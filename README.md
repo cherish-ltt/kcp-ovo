@@ -163,6 +163,17 @@ cargo bench --bench kcp-transfer -- --save-baseline before-core-perf
 cargo bench --bench kcp-transfer -- --baseline before-core-perf
 ```
 
+### 吞吐量基准测试
+
+`benches/kcp-throughput.rs` 基于 Criterion 与真实 `127.0.0.1` UDP 回环 socket，在 0%（50 MiB）与
+0.1% / 1% / 5% / 10%（各 10 MiB）五档双向对称随机丢包环境下测量真实墙钟端到端吞吐。
+采用发送端 `interval=1ms`、接收端 `interval=0ms`、`fast_mode_with_wnd(256, 256)` 与真实毫秒时钟 `current_millis()`，
+逐消息校验字节完整性并在预热首轮打印发包数、丢包数与带宽放大倍数。结果反映本机 UDP 回环传输速率，不代表公网实测带宽。
+
+```bash
+cargo bench --bench kcp-throughput
+```
+
 v0.6.0 减少输入解析与单段接收的复制、flush 临时分配和 ACK 重复扫描，
 默认 MTU 下每个实例省去一块未使用的 4284 B 缓冲。
 0% 丢包场景相对原基线的三轮复测耗时降低 8.31%–19.53%；

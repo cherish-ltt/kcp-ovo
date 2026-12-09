@@ -142,6 +142,11 @@ name = "kcp-transfer"
 path = "benches/kcp-transfer.rs"
 harness = false
 
+[[bench]]
+name = "kcp-throughput"
+path = "benches/kcp-throughput.rs"
+harness = false
+
 [[example]]
 name = "echo-server"
 path = "examples/echo-server.rs"
