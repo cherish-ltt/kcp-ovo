@@ -494,8 +494,10 @@ async fn custom_stream_config_works() {
 /// 非法地址必须返回错误而不是 panic
 #[tokio::test]
 async fn invalid_address_errors() {
-    let err = KcpStream::connect("not a valid address:::123").await;
-    assert!(err.is_err(), "非法地址应返回错误");
+    for addr in ["not a valid address", "127.0.0.1:99999"] {
+        let err = KcpStream::connect(addr).await;
+        assert!(err.is_err(), "非法地址 {addr} 应返回错误");
+    }
 }
 
 /// send_to 到未知地址必须返回错误，而不是静默丢弃
