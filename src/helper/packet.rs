@@ -3,8 +3,6 @@
 //! 本模块提供了类型安全的数据包解析和编码功能,
 //! 替代了 kcp.rs 中手动操作字节的代码
 
-use bytes::{Buf, BufMut};
-
 use crate::{
     error::{IncompleteDataType, KcpError, KcpResult},
     helper::{IKCP_OVERHEAD, KcpCmd},
@@ -59,35 +57,43 @@ impl KcpPacketHeader {
     /// 返回解析后的头部和借用的剩余数据；输入仅推进头部长度。
     #[inline]
     pub fn from_bytes<'a>(data: &mut &'a [u8]) -> KcpResult<(Self, &'a [u8])> {
-        let header = Self::read_from(data)?;
+        let header = Self::read_slice(data)?;
+        *data = &data[IKCP_OVERHEAD..];
         Ok((header, *data))
     }
 
     #[inline]
-    pub(crate) fn read_from(data: &mut impl Buf) -> KcpResult<Self> {
-        if data.remaining() < IKCP_OVERHEAD {
+    pub(crate) fn read_slice(data: &[u8]) -> KcpResult<Self> {
+        if data.len() < IKCP_OVERHEAD {
             return Err(KcpError::IncompleteData(IncompleteDataType::Header));
         }
-
         // KCP头部布局 (28字节):
-        // 0-3: conv (u32)
-        // 4: cmd (u8)
-        // 5: frg(u8)
-        // 6-7: wnd (u16)
-        // 8-15: ts (u64)
-        // 16-19: sn (u32)
-        // 20-23: una (u32)
-        // 24-27: len (u32)
-        let conv = data.get_u32();
-        let cmd = data.get_u8();
-        let frg = data.get_u8();
-        let wnd = data.get_u16();
-        let ts = data.get_u64();
-        let sn = data.get_u32();
-        let una = data.get_u32();
-        let len = data.get_u32();
+        // 0-3: conv, 4: cmd, 5: frg, 6-7: wnd, 8-15: ts, 16-19: sn, 20-23: una, 24-27: len
+        let b: &[u8; IKCP_OVERHEAD] = data[..IKCP_OVERHEAD].try_into().unwrap();
+        Ok(Self {
+            conv: u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+            cmd: KcpCmd::try_from(b[4])?,
+            frg: b[5],
+            wnd: u16::from_be_bytes([b[6], b[7]]),
+            ts: u64::from_be_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+            sn: u32::from_be_bytes([b[16], b[17], b[18], b[19]]),
+            una: u32::from_be_bytes([b[20], b[21], b[22], b[23]]),
+            len: u32::from_be_bytes([b[24], b[25], b[26], b[27]]),
+        })
+    }
 
-        Ok(Self { conv, cmd: KcpCmd::try_from(cmd)?, frg, wnd, ts, sn, una, len })
+    #[inline]
+    pub(crate) fn encode_array(&self) -> [u8; IKCP_OVERHEAD] {
+        let mut out = [0u8; IKCP_OVERHEAD];
+        out[0..4].copy_from_slice(&self.conv.to_be_bytes());
+        out[4] = self.cmd.into();
+        out[5] = self.frg;
+        out[6..8].copy_from_slice(&self.wnd.to_be_bytes());
+        out[8..16].copy_from_slice(&self.ts.to_be_bytes());
+        out[16..20].copy_from_slice(&self.sn.to_be_bytes());
+        out[20..24].copy_from_slice(&self.una.to_be_bytes());
+        out[24..28].copy_from_slice(&self.len.to_be_bytes());
+        out
     }
 
     /// 编码头部到字节数组
@@ -98,16 +104,7 @@ impl KcpPacketHeader {
     #[inline]
     pub fn to_bytes(&self) -> KcpResult<Vec<u8>> {
         let mut buf = Vec::with_capacity(IKCP_OVERHEAD + (self.len as usize));
-
-        buf.put_u32(self.conv);
-        buf.put_u8(self.cmd.into());
-        buf.put_u8(self.frg);
-        buf.put_u16(self.wnd);
-        buf.put_u64(self.ts);
-        buf.put_u32(self.sn);
-        buf.put_u32(self.una);
-        buf.put_u32(self.len);
-
+        buf.extend_from_slice(&self.encode_array());
         Ok(buf)
     }
 }

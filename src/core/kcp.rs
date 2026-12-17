@@ -6,6 +6,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use crate::KcpCmd;
 use crate::config::KcpConfig;
@@ -13,16 +14,91 @@ use crate::error::{IncompleteDataType, KcpError, KcpResult};
 use crate::helper::{
     IKCP_ASK_SEND, IKCP_ASK_TELL, IKCP_DEADLINK, IKCP_FASTACK_LIMIT, IKCP_OVERHEAD,
     IKCP_PROBE_INIT, IKCP_PROBE_LIMIT, IKCP_RTO_DEF, IKCP_RTO_MAX, IKCP_RTO_MIN, IKCP_RTO_NDL,
-    IKCP_THRESH_INIT, IKCP_THRESH_INIT_WND, IKCP_THRESH_MIN, KcpPacketHeader, current_millis,
+    IKCP_THRESH_INIT, IKCP_THRESH_INIT_WND, IKCP_THRESH_MIN, KcpPacketHeader,
 };
 use crate::queue::{KcpDeque, Segment};
 
-/// 输出回调函数类型别名
-type OutputCallback = Box<
-    dyn Fn(Vec<u8>) -> Pin<Box<dyn Future<Output = KcpResult<usize>> + Send + 'static>>
-        + Send
-        + Sync,
->;
+/// 可复用的在位输出 Future 槽，消除每包 `Box::pin` 堆分配。
+trait OutputInvoker: Send {
+    fn start(self: Pin<&mut Self>, data: Vec<u8>);
+    fn poll_send(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<KcpResult<usize>>;
+    fn cancel(self: Pin<&mut Self>);
+}
+
+struct TypedOutput<F, Fut> {
+    f: F,
+    fut: Option<Fut>,
+}
+
+impl<F, Fut> OutputInvoker for TypedOutput<F, Fut>
+where
+    F: Fn(Vec<u8>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = KcpResult<usize>> + Send + 'static,
+{
+    fn start(self: Pin<&mut Self>, data: Vec<u8>) {
+        // SAFETY: `TypedOutput` 仅封装在 `Pin<Box<_>>` 中，先清空旧 future 再就地写入新 future，不移动 `fut`。
+        let this = unsafe { self.get_unchecked_mut() };
+        this.fut = None;
+        this.fut = Some((this.f)(data));
+    }
+
+    fn poll_send(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<KcpResult<usize>> {
+        // SAFETY: `fut` 与 `Self` 结构化绑定钉住，就地轮询，Ready 后立即释放。
+        let this = unsafe { self.get_unchecked_mut() };
+        let poll = unsafe { Pin::new_unchecked(this.fut.as_mut().expect("output future active")) }
+            .poll(cx);
+        if poll.is_ready() {
+            this.fut = None;
+        }
+        poll
+    }
+
+    fn cancel(self: Pin<&mut Self>) {
+        // SAFETY: 原地丢弃未完成的 future，保留回调本身。
+        let this = unsafe { self.get_unchecked_mut() };
+        this.fut = None;
+    }
+}
+
+/// 仅提供 `&mut` 访问的同步包装，使仅在独占借用下驱动的 `!Sync` Future 槽保持 `Kcp: Sync`。
+struct SyncSlot<T>(T);
+
+// SAFETY: 仅暴露 `get_mut(&mut self)`，Rust 借用规则保证绝无并发共享访问内部 `T`。
+unsafe impl<T: Send> Sync for SyncSlot<T> {}
+
+impl<T> SyncSlot<T> {
+    #[inline]
+    fn get_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+struct PollSend<'a> {
+    invoker: Pin<&'a mut dyn OutputInvoker>,
+    done: bool,
+}
+
+impl Future for PollSend<'_> {
+    type Output = KcpResult<usize>;
+
+    #[inline]
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let poll = self.invoker.as_mut().poll_send(cx);
+        if poll.is_ready() {
+            self.done = true;
+        }
+        poll
+    }
+}
+
+impl Drop for PollSend<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.done {
+            self.invoker.as_mut().cancel();
+        }
+    }
+}
 
 /// 日志回调函数类型别名
 type LogCallback = Box<dyn Fn(&str, &Kcp) + Send + Sync>;
@@ -152,7 +228,7 @@ pub struct Kcp {
 
     // 回调
     /// 输出回调：将 KCP 数据包交给底层传输
-    output: Option<OutputCallback>,
+    output: Option<SyncSlot<Pin<Box<dyn OutputInvoker>>>>,
     /// 日志回调
     writelog: Option<LogCallback>,
 }
@@ -254,7 +330,7 @@ impl Kcp {
         F: Fn(Vec<u8>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = KcpResult<usize>> + Send + 'static,
     {
-        self.output = Some(Box::new(move |data| Box::pin(callback(data))));
+        self.output = Some(SyncSlot(Box::pin(TypedOutput { f: callback, fut: None })));
     }
 
     /// 设置日志回调函数
@@ -354,7 +430,7 @@ impl Kcp {
                 KcpCmd::Push,
                 frg,
                 self.rcv_wnd.saturating_sub(self.nrcv_que as u16),
-                current_millis(),
+                self.current,
                 self.snd_nxt,
                 self.snd_una,
                 size as u32,
@@ -491,9 +567,9 @@ impl Kcp {
         if data.len() < IKCP_OVERHEAD {
             return Err(KcpError::IncompleteData(IncompleteDataType::Header));
         }
-        let mut buf = data;
         // 解析头部
-        let header = KcpPacketHeader::read_from(&mut buf)?;
+        let header = KcpPacketHeader::read_slice(data)?;
+        let buf = &data[IKCP_OVERHEAD..];
         if buf.len() < header.len as usize {
             return Err(KcpError::IncompleteData(IncompleteDataType::Payload));
         }
@@ -689,20 +765,17 @@ impl Kcp {
     /// 窗口通告使用可用窗口（rcv_wnd - nrcv_que）而非总窗口 rcv_wnd，
     /// 与控制段 header 中 wnd 字段的设置一致。
     async fn send_control(&mut self, cmd: KcpCmd, sn: u32) -> KcpResult<()> {
-        self.send_packet(
-            KcpPacketHeader::new(
-                self.conv,
-                cmd,
-                0,
-                self.rcv_wnd.saturating_sub(self.nrcv_que as u16),
-                current_millis(),
-                sn,
-                self.rcv_nxt,
-                0,
-            )
-            .to_bytes()?,
-        )
-        .await
+        let header = KcpPacketHeader::new(
+            self.conv,
+            cmd,
+            0,
+            self.rcv_wnd.saturating_sub(self.nrcv_que as u16),
+            self.current,
+            sn,
+            self.rcv_nxt,
+            0,
+        );
+        self.send_packet(header.encode_array().to_vec()).await
     }
 
     /// 刷新发送缓冲区：将 snd_queue 移入 snd_buf，发送数据段、ACK、窗口探测
@@ -821,7 +894,8 @@ impl Kcp {
             header.conv = self.conv;
             header.cmd = KcpCmd::Push;
             header.len = seg.kcp_packet.data.len() as u32;
-            let mut data = header.to_bytes()?;
+            let mut data = Vec::with_capacity(IKCP_OVERHEAD + seg.kcp_packet.data.len());
+            data.extend_from_slice(&header.encode_array());
             data.extend_from_slice(&seg.kcp_packet.data);
             self.send_packet(data).await?;
             // await 取消或报错时保留原状态，只提交已成功输出的段。
@@ -843,10 +917,12 @@ impl Kcp {
         Ok(())
     }
 
-    /// 统一的发送接口（处理 output 回调的借用问题）
+    /// 统一的发送接口（复用在位 Future 槽，避免每包堆分配）
     async fn send_packet(&mut self, data: Vec<u8>) -> KcpResult<()> {
-        let output = self.output.as_ref().ok_or(KcpError::OutputNotSet)?;
-        output(data).await?;
+        let output = self.output.as_mut().ok_or(KcpError::OutputNotSet)?;
+        let mut invoker = output.get_mut().as_mut();
+        invoker.as_mut().start(data);
+        PollSend { invoker, done: false }.await?;
         self.xmit = self.xmit.wrapping_add(1);
         Ok(())
     }
@@ -927,7 +1003,7 @@ impl Kcp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::helper::KcpCmd;
+    use crate::helper::{KcpCmd, current_millis};
     use std::sync::{Arc, Mutex};
 
     #[test]
