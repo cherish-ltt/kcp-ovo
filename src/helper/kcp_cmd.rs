@@ -1,8 +1,6 @@
 use crate::{KcpError, KcpResult};
 
 /// KCP协议命令类型
-///
-/// 定义了KCP协议支持的4种命令类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KcpCmd {
     /// 推送数据命令
@@ -18,35 +16,28 @@ pub enum KcpCmd {
 impl TryFrom<u8> for KcpCmd {
     type Error = KcpError;
 
+    #[inline]
     fn try_from(value: u8) -> KcpResult<Self> {
         match value {
-            81 => Ok(KcpCmd::Push),
-            82 => Ok(KcpCmd::Ack),
-            83 => Ok(KcpCmd::Wask),
-            84 => Ok(KcpCmd::Wins),
+            81 => Ok(Self::Push),
+            82 => Ok(Self::Ack),
+            83 => Ok(Self::Wask),
+            84 => Ok(Self::Wins),
             _ => Err(KcpError::InvalidCommand(value as u32)),
         }
     }
 }
 
 impl From<KcpCmd> for u32 {
+    #[inline]
     fn from(cmd: KcpCmd) -> Self {
-        match cmd {
-            KcpCmd::Push => 81,
-            KcpCmd::Ack => 82,
-            KcpCmd::Wask => 83,
-            KcpCmd::Wins => 84,
-        }
+        cmd as u32
     }
 }
 
 impl From<KcpCmd> for u8 {
+    #[inline]
     fn from(cmd: KcpCmd) -> Self {
-        match cmd {
-            KcpCmd::Push => 81,
-            KcpCmd::Ack => 82,
-            KcpCmd::Wask => 83,
-            KcpCmd::Wins => 84,
-        }
+        cmd as u8
     }
 }

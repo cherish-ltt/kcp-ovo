@@ -131,34 +131,22 @@ pub(super) struct SessionOutput {
 impl SessionOutput {
     /// 由会话工作任务直接发送 UDP 报文；通过 `session.with_open` 与回收互斥，关闭后绝不补发。
     pub(super) async fn send(&self, data: &[u8]) -> KcpResult<usize> {
-        match self.session.with_open(|| self.socket.try_send_to(data, self.addr))? {
-            Ok(n) => return Ok(n),
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {},
-            Err(e) => {
-                error!("socket.send_to err: {:?}", e);
-                self.clients.remove_if(&self.addr, |_, client| client.id == self.id);
-                return Err(KcpError::from(e));
-            },
-        }
         let deadline = Instant::now() + Duration::from_millis(100);
         loop {
-            let remain = deadline.saturating_duration_since(Instant::now());
-            match timeout(remain, self.socket.writable()).await {
-                Ok(Ok(())) => {
-                    match self.session.with_open(|| self.socket.try_send_to(data, self.addr))? {
-                        Ok(n) => return Ok(n),
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
-                        Err(e) => {
-                            error!("socket.send_to err: {:?}", e);
-                            self.clients.remove_if(&self.addr, |_, client| client.id == self.id);
-                            return Err(KcpError::from(e));
-                        },
+            match self.session.with_open(|| self.socket.try_send_to(data, self.addr))? {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    let remain = deadline.saturating_duration_since(Instant::now());
+                    if !matches!(timeout(remain, self.socket.writable()).await, Ok(Ok(()))) {
+                        error!("socket.send_to err: timed out or writable failed");
+                        self.clients.remove_if(&self.addr, |_, client| client.id == self.id);
+                        return Err(KcpError::IoError("UDP output stopped".to_string()));
                     }
                 },
-                result => {
-                    error!("socket.send_to err: {:?}", result);
+                Err(e) => {
+                    error!("socket.send_to err: {:?}", e);
                     self.clients.remove_if(&self.addr, |_, client| client.id == self.id);
-                    return Err(KcpError::IoError("UDP output stopped".to_string()));
+                    return Err(KcpError::from(e));
                 },
             }
         }

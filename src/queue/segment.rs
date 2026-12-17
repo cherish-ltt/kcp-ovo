@@ -1,31 +1,21 @@
 //! KCP数据段定义
-//!
-//! 本模块定义了KCP协议中的数据段结构，对应C代码中的IKCPSEG
 
 use crate::{
     KcpCmd, KcpResult,
     helper::{IKCP_OVERHEAD, KcpPacket, KcpPacketHeader},
 };
 
-/// KCP数据段
-///
-/// 表示KCP协议中的一个数据包段，包含头部信息和数据载荷
+/// KCP数据段（对应 IKCPSEG）
 #[derive(Debug, Clone)]
 pub struct Segment {
-    /// 数据包
     pub kcp_packet: KcpPacket,
-    /// 重传时间戳
     pub resendts: u64,
-    /// 超时重传时间（毫秒）
     pub rto: u64,
-    /// 快速重传计数
     pub fastack: u32,
-    /// 发送次数
     pub xmit: u32,
 }
 
 impl Segment {
-    /// 创建新的数据段，发送相关字段初始化为 0
     #[inline]
     pub fn new(kcp_packet: KcpPacket) -> Self {
         Self { resendts: 0, rto: 0, fastack: 0, xmit: 0, kcp_packet }
@@ -36,31 +26,26 @@ impl Segment {
         Ok(Self::new(KcpPacket::from_header_and_data(header, data)?))
     }
 
-    /// 获取段的总大小（包含头部）
     #[inline]
     pub fn size(&self) -> usize {
         IKCP_OVERHEAD + self.kcp_packet.data.len()
     }
 
-    /// 检查段是否为空（无数据载荷）
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.kcp_packet.data.is_empty()
     }
 
-    /// 借用载荷；需要独立所有权时使用 `to_vec()`。
     #[inline]
     pub fn get_data(&self) -> &[u8] {
         &self.kcp_packet.data
     }
 
-    /// 取conv
     #[inline]
     pub fn get_conv(&self) -> u32 {
         self.kcp_packet.header.conv
     }
 
-    /// 取cmd
     #[inline]
     pub fn get_cmd(&self) -> KcpCmd {
         self.kcp_packet.header.cmd

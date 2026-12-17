@@ -68,51 +68,41 @@ enum PacketSource {
 impl PacketSource {
     async fn recv_batch(&mut self, kcp: &mut Kcp) -> bool {
         match self {
-            Self::Socket(socket, buf) => match socket.recv(buf).await {
-                Ok(n) => {
-                    if let Err(e) = kcp.input(&buf[..n]) {
-                        error!("kcp input err:{}", e);
+            Self::Socket(socket, buf) => {
+                let mut res = socket.recv(buf).await;
+                for i in 0..64 {
+                    match res {
+                        Ok(n) => {
+                            if let Err(e) = kcp.input(&buf[..n]) {
+                                error!("kcp input err:{}", e);
+                            }
+                            res = socket.try_recv(buf);
+                        },
+                        Err(e) if i > 0 && e.kind() == io::ErrorKind::WouldBlock => return true,
+                        Err(e) => {
+                            error!("socket err:{}", e);
+                            return false;
+                        },
                     }
-                    for _ in 0..63 {
-                        match socket.try_recv(buf) {
-                            Ok(m) => {
-                                if let Err(e) = kcp.input(&buf[..m]) {
-                                    error!("kcp input err:{}", e);
-                                }
-                            },
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                            Err(e) => {
-                                error!("socket err:{}", e);
-                                return false;
-                            },
-                        }
-                    }
-                    true
-                },
-                Err(e) => {
-                    error!("socket err:{}", e);
-                    false
-                },
+                }
+                true
             },
-            Self::Channel(rx) => match rx.recv().await {
-                Some(pkt) => {
-                    if let Err(e) = kcp.input(&pkt) {
-                        error!("listener kcp input data err:{}", e);
+            Self::Channel(rx) => {
+                let Some(pkt) = rx.recv().await else { return false };
+                let mut next = Ok(pkt);
+                for _ in 0..64 {
+                    match next {
+                        Ok(pkt) => {
+                            if let Err(e) = kcp.input(&pkt) {
+                                error!("listener kcp input data err:{}", e);
+                            }
+                            next = rx.try_recv();
+                        },
+                        Err(mpsc::error::TryRecvError::Empty) => return true,
+                        Err(mpsc::error::TryRecvError::Disconnected) => return false,
                     }
-                    for _ in 0..63 {
-                        match rx.try_recv() {
-                            Ok(more) => {
-                                if let Err(e) = kcp.input(&more) {
-                                    error!("listener kcp input data err:{}", e);
-                                }
-                            },
-                            Err(mpsc::error::TryRecvError::Empty) => break,
-                            Err(mpsc::error::TryRecvError::Disconnected) => return false,
-                        }
-                    }
-                    true
-                },
-                None => false,
+                }
+                true
             },
         }
     }
@@ -123,6 +113,16 @@ struct ActorCtx<F> {
     lifecycle: Arc<Lifecycle>,
     diagnostics: Diagnostics,
     wrap: F,
+}
+
+async fn flush_immediate(kcp: &mut Kcp) -> bool {
+    if kcp.has_immediate_output()
+        && let Err(e) = kcp.flush_now(current_millis()).await
+    {
+        error!("kcp flush err:{}", e);
+        return false;
+    }
+    true
 }
 
 fn drain_send_commands(
@@ -199,13 +199,7 @@ async fn run_kcp_actor<M, F>(
                 diag_dirty = true;
             }
             ok = source.recv_batch(&mut kcp) => {
-                if !ok { break; }
-                if kcp.has_immediate_output()
-                    && let Err(e) = kcp.flush_now(current_millis()).await
-                {
-                    error!("kcp flush err:{}", e);
-                    break;
-                }
+                if !ok || !flush_immediate(&mut kcp).await { break; }
                 diag_dirty = true;
             }
             _ = async { pending.as_mut().unwrap().closed().await }, if pending.is_some() => {
@@ -218,13 +212,9 @@ async fn run_kcp_actor<M, F>(
                             error!("send data err:{}", e);
                             break;
                         }
-                        if drain_send_commands(&mut kcp, &mut cmd_rx, &mut pending) {
-                            break;
-                        }
-                        if kcp.has_immediate_output()
-                            && let Err(e) = kcp.flush_now(current_millis()).await
+                        if drain_send_commands(&mut kcp, &mut cmd_rx, &mut pending)
+                            || !flush_immediate(&mut kcp).await
                         {
-                            error!("kcp flush err:{}", e);
                             break;
                         }
                         diag_dirty = true;
@@ -458,6 +448,74 @@ impl Drop for Clinet {
     }
 }
 
+struct ListenerSessionCtx {
+    clients: Arc<DashMap<SocketAddr, Clinet>>,
+    socket: Arc<UdpSocket>,
+    recv_tx: Sender<ReceivedMessage>,
+    lifecycle: Arc<Lifecycle>,
+    kcp_config: KcpConfig,
+    update_interval: Duration,
+    mss: usize,
+}
+
+fn spawn_listener_session(
+    addr: SocketAddr,
+    conv: u32,
+    first_packet: Vec<u8>,
+    id: u64,
+    shared: &ListenerSessionCtx,
+) {
+    let Ok(mut kcp) = Kcp::new(0, shared.kcp_config.clone()) else {
+        error!("Kcp create failed");
+        return;
+    };
+    let (data_tx, data_rx) = mpsc::channel::<Vec<u8>>(CHANNEL_SIZE);
+    let (send_tx, send_rx) = mpsc::channel::<SendCommand>(CHANNEL_SIZE);
+    let diagnostics = Diagnostics::new(&kcp);
+    let session = Lifecycle::new();
+    let received = Lifecycle::new();
+    let validity = received.clone();
+    let output = SessionOutput {
+        clients: shared.clients.clone(),
+        session: session.clone(),
+        socket: shared.socket.clone(),
+        addr,
+        id,
+    };
+    kcp.set_output(move |data| {
+        let output = output.clone();
+        async move { output.send(&data).await }
+    });
+    let ctx = ActorCtx {
+        update_interval: shared.update_interval,
+        lifecycle: session.clone(),
+        diagnostics: diagnostics.clone(),
+        wrap: move |data| ReceivedMessage { data, addr, valid: validity.clone() },
+    };
+    let main_handle = tokio::spawn(run_kcp_actor(
+        kcp,
+        PacketSource::Channel(data_rx),
+        send_rx,
+        shared.recv_tx.clone(),
+        ctx,
+    ));
+    if let Err(e) = data_tx.try_send(first_packet) {
+        warn!("listener packet queue: {}", e);
+    }
+    let client = Clinet {
+        addr,
+        main_handle,
+        data_tx,
+        sender: KcpSender { channel: send_tx, lifecycle: session, mss: shared.mss },
+        received,
+        conv,
+        id,
+        last_active: Instant::now(),
+        diagnostics,
+    };
+    let _ = shared.lifecycle.with_open(|| shared.clients.insert(addr, client));
+}
+
 struct ClientCleanup(Arc<DashMap<SocketAddr, Clinet>>);
 
 impl Drop for ClientCleanup {
@@ -528,6 +586,15 @@ impl KcpListener {
         let (close_tx, mut close_rx) = mpsc::channel::<CloseRequest>(CHANNEL_SIZE);
         let max_sessions = config.max_sessions;
         let idle_timeout = config.session_idle_timeout;
+        let shared = ListenerSessionCtx {
+            clients: clients.clone(),
+            socket: socket.clone(),
+            recv_tx,
+            lifecycle: lifecycle.clone(),
+            kcp_config,
+            update_interval: config.update_interval,
+            mss,
+        };
 
         let main_handle: JoinHandle<()> = tokio::spawn(async move {
             let _stopped = stopped;
@@ -561,70 +628,23 @@ impl KcpListener {
                                 && payload.len() == header.len as usize
                             {
                                 match clients_clone.get_mut(&addr) {
-                                    Some(mut client) => {
-                                        if client.conv == header.conv {
-                                            client.last_active = Instant::now();
-                                            if let Err(e) = client.data_tx.try_send(buf[..size].to_vec()) {
-                                                warn!("listener packet queue: {}", e);
-                                            }
+                                    Some(mut client) if client.conv == header.conv => {
+                                        client.last_active = Instant::now();
+                                        if let Err(e) = client.data_tx.try_send(buf[..size].to_vec()) {
+                                            warn!("listener packet queue: {}", e);
                                         }
                                     }
+                                    Some(_) => {}
                                     None if clients_clone.len() < max_sessions => {
                                         let id = next_id;
                                         next_id = next_id.wrapping_add(1);
-                                        if let Ok(mut kcp) = Kcp::new(0, kcp_config.clone()) {
-                                            let (data_tx, data_rx) = mpsc::channel::<Vec<u8>>(CHANNEL_SIZE);
-                                            let (send_tx, send_rx) = mpsc::channel::<SendCommand>(CHANNEL_SIZE);
-                                            let diagnostics = Diagnostics::new(&kcp);
-                                            let session = Lifecycle::new();
-                                            let received = Lifecycle::new();
-                                            let validity = received.clone();
-                                            let output = SessionOutput {
-                                                clients: clients_clone.clone(),
-                                                session: session.clone(),
-                                                socket: socket.clone(),
-                                                addr,
-                                                id,
-                                            };
-                                            kcp.set_output(move |data| {
-                                                let output = output.clone();
-                                                async move { output.send(&data).await }
-                                            });
-                                            let ctx = ActorCtx {
-                                                update_interval: config.update_interval,
-                                                lifecycle: session.clone(),
-                                                diagnostics: diagnostics.clone(),
-                                                wrap: move |data| ReceivedMessage {
-                                                    data,
-                                                    addr,
-                                                    valid: validity.clone(),
-                                                },
-                                            };
-                                            let main_handle = tokio::spawn(run_kcp_actor(
-                                                kcp,
-                                                PacketSource::Channel(data_rx),
-                                                send_rx,
-                                                recv_tx.clone(),
-                                                ctx,
-                                            ));
-                                            if let Err(e) = data_tx.try_send(buf[..size].to_vec()) {
-                                                warn!("listener packet queue: {}", e);
-                                            }
-                                            let client = Clinet {
-                                                addr,
-                                                main_handle,
-                                                data_tx,
-                                                sender: KcpSender { channel: send_tx, lifecycle: session, mss },
-                                                received,
-                                                conv: header.conv,
-                                                id,
-                                                last_active: Instant::now(),
-                                                diagnostics,
-                                            };
-                                            let _ = _stopped.0.with_open(|| clients_clone.insert(addr, client));
-                                        } else {
-                                            error!("Kcp create failed");
-                                        }
+                                        spawn_listener_session(
+                                            addr,
+                                            header.conv,
+                                            buf[..size].to_vec(),
+                                            id,
+                                            &shared,
+                                        );
                                     }
                                     None => {}
                                 }

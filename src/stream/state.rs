@@ -364,4 +364,25 @@ mod tests {
         finish_drain(&receiver, &mut pending, &lifecycle);
         completed.await.unwrap();
     }
+
+    #[test]
+    #[ignore = "manual sampling-cost measurement; run with --release --ignored --nocapture"]
+    fn sampling_cost() {
+        let kcp = Kcp::new(1, KcpConfig::fast_mode()).unwrap();
+        let cache = Diagnostics::new(&kcp);
+        let iterations = 1_000_000;
+        let started = Instant::now();
+        for _ in 0..iterations {
+            cache.update(std::hint::black_box(&kcp));
+        }
+        let update_ns = started.elapsed().as_nanos() / iterations;
+        let started = Instant::now();
+        for _ in 0..iterations {
+            std::hint::black_box(cache.get().unwrap());
+        }
+        let query_ns = started.elapsed().as_nanos() / iterations;
+        println!(
+            "diagnostics: {update_ns} ns/sample, {query_ns} ns/query ({iterations} iterations)"
+        );
+    }
 }
