@@ -4,7 +4,7 @@
 //! 包含流模式（Stream Mode）支持：流模式下所有分片 frg=0，
 //! 接收端按 sn 顺序连续拼接字节交付，无消息边界，不受 255 分片限制。
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -14,9 +14,91 @@ use crate::error::{IncompleteDataType, KcpError, KcpResult};
 use crate::helper::{
     IKCP_ASK_SEND, IKCP_ASK_TELL, IKCP_DEADLINK, IKCP_FASTACK_LIMIT, IKCP_OVERHEAD,
     IKCP_PROBE_INIT, IKCP_PROBE_LIMIT, IKCP_RTO_DEF, IKCP_RTO_MAX, IKCP_RTO_MIN, IKCP_RTO_NDL,
-    IKCP_THRESH_INIT, IKCP_THRESH_INIT_WND, IKCP_THRESH_MIN, KcpPacketHeader,
+    IKCP_THRESH_INIT, IKCP_THRESH_INIT_WND, IKCP_THRESH_MIN, KcpPacket, KcpPacketHeader,
 };
 use crate::queue::{KcpDeque, Segment};
+
+#[inline]
+fn timediff_u32(later: u32, earlier: u32) -> i32 {
+    (later as i32).wrapping_sub(earlier as i32)
+}
+
+#[inline]
+fn timediff_u64(later: u64, earlier: u64) -> i64 {
+    (later as i64).wrapping_sub(earlier as i64)
+}
+
+#[inline]
+fn min_ts(acc: Option<u64>, ts: u64) -> Option<u64> {
+    Some(match acc {
+        Some(prev) if timediff_u64(prev, ts) <= 0 => prev,
+        _ => ts,
+    })
+}
+
+/// 零哈希内联位图 ACK 集合：1024 位窗口内零堆分配，超限回退 Vec。
+struct AckSet {
+    bits: [u64; 16],
+    base: u32,
+    len: usize,
+    overflow: Vec<u32>,
+}
+
+impl AckSet {
+    #[inline]
+    fn new() -> Self {
+        Self { bits: [0; 16], base: 0, len: 0, overflow: Vec::new() }
+    }
+
+    #[inline]
+    fn contains(&self, sn: u32) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        let off = sn.wrapping_sub(self.base) as usize;
+        if off < 1024 {
+            (self.bits[off >> 6] & (1u64 << (off & 63))) != 0
+        } else {
+            self.overflow.contains(&sn)
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, sn: u32) {
+        if self.len == 0 {
+            self.base = sn & !63;
+        }
+        let off = sn.wrapping_sub(self.base) as usize;
+        if off < 1024 {
+            let mask = 1u64 << (off & 63);
+            if (self.bits[off >> 6] & mask) == 0 {
+                self.bits[off >> 6] |= mask;
+                self.len += 1;
+            }
+        } else if !self.overflow.contains(&sn) {
+            self.overflow.push(sn);
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, sn: u32) {
+        if self.len == 0 {
+            return;
+        }
+        let off = sn.wrapping_sub(self.base) as usize;
+        if off < 1024 {
+            let mask = 1u64 << (off & 63);
+            if (self.bits[off >> 6] & mask) != 0 {
+                self.bits[off >> 6] &= !mask;
+                self.len -= 1;
+            }
+        } else if let Some(pos) = self.overflow.iter().position(|&x| x == sn) {
+            self.overflow.swap_remove(pos);
+            self.len -= 1;
+        }
+    }
+}
 
 /// 可复用的在位输出 Future 槽，消除每包 `Box::pin` 堆分配。
 trait OutputInvoker: Send {
@@ -214,7 +296,15 @@ pub struct Kcp {
     // ACK
     /// ACK 列表（待发送的确认序列号）
     acklist: VecDeque<u32>,
-    acknowledged: HashSet<u32>,
+    acknowledged: AckSet,
+
+    // snd_buf O(1) 快速路径缓存（`!snd_buf.dirty` 时有效）
+    min_resendts_lb: Option<u64>,
+    resend_exact: bool,
+    has_unsent: bool,
+    first_unsent: usize,
+    max_xmit: u32,
+    max_fastack: u32,
 
     /// 快速重传：重复 ACK 达到此次数则立即重传（0 = 禁用）
     pub fastresend: i32,
@@ -308,7 +398,13 @@ impl Kcp {
             snd_buf: KcpDeque::new(),
             rcv_buf: KcpDeque::new(),
             acklist: VecDeque::with_capacity(16),
-            acknowledged: HashSet::new(),
+            acknowledged: AckSet::new(),
+            min_resendts_lb: None,
+            resend_exact: true,
+            has_unsent: false,
+            first_unsent: 0,
+            max_xmit: 0,
+            max_fastack: 0,
             fastresend: config.fastresend,
             fastlimit: IKCP_FASTACK_LIMIT,
             nocwnd: config.nocwnd,
@@ -411,38 +507,36 @@ impl Kcp {
     /// 返回发送的字节数，失败返回错误
     pub fn send(&mut self, data: &[u8]) -> KcpResult<usize> {
         let len = data.len();
-        Self::validate_send_size(len, self.mss as usize, self.stream_mode)?;
+        let mss = self.mss as usize;
+        Self::validate_send_size(len, mss, self.stream_mode)?;
         if len == 0 {
             return Ok(0);
         }
-        let count = len.div_ceil(self.mss as usize);
-        let is_stream = self.stream_mode;
+        let count = len.div_ceil(mss);
+        self.snd_queue.reserve(count);
+        let wnd = self.rcv_wnd.saturating_sub(self.nrcv_que as u16);
+        let mut frg = if self.stream_mode { 0 } else { count as u8 };
 
-        let mut sent = 0;
-        let mut buf = data;
-        for i in 0..count {
-            let size = buf.len().min(self.mss as usize);
-            // 流模式所有 frg=0；非流模式递减 frg 链
-            let frg = if is_stream { 0 } else { (count - i - 1) as u8 };
-            // 通告剩余空间而非总窗口，否则接收端已满时对端仍会持续超发
+        for chunk in data.chunks(mss) {
+            if !self.stream_mode {
+                frg -= 1;
+            }
             let header = KcpPacketHeader::new(
                 self.conv,
                 KcpCmd::Push,
                 frg,
-                self.rcv_wnd.saturating_sub(self.nrcv_que as u16),
+                wnd,
                 self.current,
                 self.snd_nxt,
                 self.snd_una,
-                size as u32,
+                chunk.len() as u32,
             );
-            let seg = Segment::new_with_header_and_data(header, &buf[..size])?;
-            self.snd_queue.push_back(seg);
+            self.snd_queue
+                .push_back_clean(Segment::new(KcpPacket::new_with_data(header, chunk.to_vec())));
             self.snd_nxt = self.snd_nxt.wrapping_add(1);
-            self.nsnd_que = self.nsnd_que.saturating_add(1);
-            buf = &buf[size..];
-            sent += size;
         }
-        Ok(sent)
+        self.nsnd_que = self.nsnd_que.saturating_add(count);
+        Ok(len)
     }
 
     pub(crate) fn validate_send_size(len: usize, mss: usize, stream_mode: bool) -> KcpResult<()> {
@@ -591,9 +685,24 @@ impl Kcp {
         // 根据命令类型处理
         match header.cmd {
             KcpCmd::Ack => {
-                if !self.acknowledged.contains(&header.sn) && self.parse_ack(header.sn) {
-                    self.acknowledged.insert(header.sn);
-                    self.parse_fastack(header.sn);
+                if !self.acknowledged.contains(header.sn) {
+                    let idx = self.find_snd_buf(header.sn);
+                    if self.parse_ack_at(idx) {
+                        let will_pop = timediff_u32(header.una, self.snd_una) > 0
+                            && timediff_u32(self.snd_nxt, header.una) >= 0
+                            && timediff_u32(header.una, header.sn) > 0;
+                        if !will_pop {
+                            self.acknowledged.insert(header.sn);
+                            if let Some(i) = idx
+                                && let Some(seg) = self.snd_buf.get_mut_clean(i)
+                            {
+                                seg.fastack = 0;
+                            }
+                        }
+                        if idx.is_none_or(|i| i > 0) {
+                            self.parse_fastack_until(header.sn, idx);
+                        }
+                    }
                 }
                 if let Some(ref writelog) = self.writelog {
                     writelog(&format!("input ack: sn={}", header.sn), self);
@@ -602,23 +711,30 @@ impl Kcp {
             KcpCmd::Push => {
                 // 窗口上界必须用 u32 回绕比较：SN 回绕后 rcv_nxt + rcv_wnd 会越过
                 // u32 上限，用 u64 展开比较会把回绕点另一侧的合法段判成窗口外。
-                if self.timediff_u32(header.sn, self.rcv_nxt.wrapping_add(self.rcv_wnd as u32)) >= 0
-                {
+                if timediff_u32(header.sn, self.rcv_nxt.wrapping_add(self.rcv_wnd as u32)) >= 0 {
                     return Ok(());
                 }
                 self.acklist.push_back(header.sn);
-                if self.timediff_u32(header.sn, self.rcv_nxt) < 0 {
+                let diff = timediff_u32(header.sn, self.rcv_nxt);
+                if diff < 0 {
                     return Ok(());
                 }
-                for seg in self.rcv_buf.iter() {
-                    if seg.kcp_packet.header.sn == header.sn {
-                        return Ok(());
+                if diff == 0
+                    && self.nrcv_que < self.rcv_wnd as usize
+                    && self.rcv_buf.front().is_none_or(|s| s.kcp_packet.header.sn != header.sn)
+                {
+                    // 顺序到达热路径：直接入 rcv_queue，免除 rcv_buf 搜索与二次搬运
+                    let newseg = Segment::new(KcpPacket::new_with_data(header, buf.to_vec()));
+                    self.rcv_queue.push_back_clean(newseg);
+                    self.nrcv_que += 1;
+                    self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
+                    if !self.rcv_buf.is_empty() {
+                        self.move_rcv_buf_to_queue();
                     }
+                } else {
+                    self.parse_data_slice(header, buf);
+                    self.move_rcv_buf_to_queue();
                 }
-
-                let newseg = Segment::new_with_header_and_data(header, buf)?;
-                self.parse_data(newseg);
-                self.move_rcv_buf_to_queue();
             },
             KcpCmd::Wask => self.probe |= IKCP_ASK_TELL,
             KcpCmd::Wins => {},
@@ -655,67 +771,81 @@ impl Kcp {
         Ok(())
     }
 
+    #[inline]
+    fn find_snd_buf(&self, sn: u32) -> Option<usize> {
+        let front = self.snd_buf.front()?;
+        let idx = sn.wrapping_sub(front.kcp_packet.header.sn) as usize;
+        if let Some(seg) = self.snd_buf.get(idx)
+            && seg.kcp_packet.header.sn == sn
+        {
+            return Some(idx);
+        }
+        self.snd_buf.iter().position(|s| s.kcp_packet.header.sn == sn)
+    }
+
     /// 移除 snd_buf 中所有 sn < una 的已确认段，并推进 snd_una
-    ///
-    /// snd_una 必须跟随推进，否则 input() 里 `timediff_u32(header.una, snd_una) > 0`
-    /// 对每个包都成立，
     fn parse_una(&mut self, una: u32) {
+        let mut popped = 0usize;
         while let Some(seg) = self.snd_buf.front() {
-            if self.timediff_u32(una, seg.kcp_packet.header.sn) > 0 {
-                self.acknowledged.remove(&seg.kcp_packet.header.sn);
-                self.snd_buf.pop_front();
+            if timediff_u32(una, seg.kcp_packet.header.sn) > 0 {
+                let sn = seg.kcp_packet.header.sn;
+                let resendts = seg.resendts;
+                self.acknowledged.remove(sn);
+                self.snd_buf.pop_front_clean();
                 self.nsnd_buf -= 1;
+                popped += 1;
+                if self.min_resendts_lb == Some(resendts) {
+                    self.resend_exact = false;
+                }
             } else {
                 break;
             }
         }
-        // snd_una 必须跟随未被确认的最小 SN
-        // 只允许单调前进：乱序或过期的 una 不能把 snd_una 拉回去，
-        // 否则回绕点附近会与 snd_buf 内的段脱节。
-        if self.timediff_u32(una, self.snd_una) > 0 {
+        self.first_unsent = self.first_unsent.saturating_sub(popped);
+        if self.snd_buf.is_empty() {
+            self.min_resendts_lb = None;
+            self.resend_exact = true;
+            self.has_unsent = false;
+            self.first_unsent = 0;
+            self.max_xmit = 0;
+            self.max_fastack = 0;
+        }
+        // 只允许单调前进，否则回绕点附近会与 snd_buf 脱节
+        if timediff_u32(una, self.snd_una) > 0 {
             self.snd_una = una;
         }
         self.ts_lastack = self.current;
     }
 
     /// 处理单个 ACK 的 RTT 采样
-    ///
-    /// 只负责 RTT/RTO 估计，不推进确认、不删除 `snd_buf`；
-    /// 确认的唯一驱动者是包头携带的 `una`（见 `parse_una`）。
+    #[allow(dead_code)]
     fn parse_ack(&mut self, sn: u32) -> bool {
+        let idx = self.find_snd_buf(sn);
+        self.parse_ack_at(idx)
+    }
+
+    fn parse_ack_at(&mut self, idx: Option<usize>) -> bool {
+        let Some(idx) = idx else { return false };
         let current = self.current;
-        let mut rtt_update = None;
-        let mut sent = false;
-        for seg in self.snd_buf.iter() {
-            // 必须精确匹配：snd_buf 按 SN 升序，用 `>= 0` 会让 RTT 永远取首段
-            if self.timediff_u32(sn, seg.kcp_packet.header.sn) == 0 {
-                sent = seg.xmit > 0;
-                // Karn 算法：重传段的 ts 仍是首传时刻，采样会把重传等待时间
-                // 算进 RTT，使 rttval 膨胀、RTO 迅速退避到几十秒。
-                if seg.xmit == 1 {
-                    let rtt = self.timediff_u64(current, seg.kcp_packet.header.ts);
-                    if rtt >= 0 {
-                        rtt_update = if self.rx_srtt == 0 {
-                            Some((rtt, rtt / 2))
-                        } else {
-                            let delta = rtt - self.rx_srtt;
-                            Some((
-                                self.rx_srtt + delta / 8,
-                                self.rx_rttval + (delta.abs() - self.rx_rttval) / 4,
-                            ))
-                        };
-                    }
-                }
-                break;
+        let seg = self.snd_buf.get(idx).unwrap();
+        let sent = seg.xmit > 0;
+        // Karn 算法：仅首传段参与 RTT 采样
+        if seg.xmit == 1 {
+            let rtt = timediff_u64(current, seg.kcp_packet.header.ts);
+            if rtt >= 0 {
+                let (srtt, rttval) = if self.rx_srtt == 0 {
+                    (rtt, rtt / 2)
+                } else {
+                    let delta = rtt - self.rx_srtt;
+                    (self.rx_srtt + delta / 8, self.rx_rttval + (delta.abs() - self.rx_rttval) / 4)
+                };
+                self.rtt_sampled = true;
+                self.rx_srtt = srtt;
+                self.rx_rttval = rttval;
+                self.rx_rto = ((srtt as u64) + self.interval.max(4 * rttval as u64))
+                    .max(self.rx_minrto)
+                    .min(IKCP_RTO_MAX);
             }
-        }
-        if let Some((srtt, rttval)) = rtt_update {
-            self.rtt_sampled = true;
-            self.rx_srtt = srtt;
-            self.rx_rttval = rttval;
-            self.rx_rto = ((srtt as u64) + self.interval.max(4 * rttval as u64))
-                .max(self.rx_minrto)
-                .min(IKCP_RTO_MAX);
         }
         if sent {
             self.ts_lastack = current;
@@ -724,29 +854,48 @@ impl Kcp {
     }
 
     /// 根据更高的 ACK 序列号增加前序段的快速重传计数。
+    #[allow(dead_code)]
     fn parse_fastack(&mut self, sn: u32) {
-        for seg in self.snd_buf.iter_mut() {
+        self.parse_fastack_until(sn, None);
+    }
+
+    fn parse_fastack_until(&mut self, sn: u32, limit: Option<usize>) {
+        let end = limit.unwrap_or(self.snd_buf.len());
+        for idx in 0..end {
+            let seg = self.snd_buf.get_mut_clean(idx).unwrap();
             let diff = (sn as i32).wrapping_sub(seg.kcp_packet.header.sn as i32);
-            // snd_buf 按回绕序排列；更高段不受本次 ACK 影响，已确认段的计数已清零。
             if diff < 0 {
                 break;
             }
-            if self.acknowledged.contains(&seg.kcp_packet.header.sn) {
+            if self.acknowledged.contains(seg.kcp_packet.header.sn) {
                 seg.fastack = 0;
             } else if diff > 0 && seg.xmit > 0 && seg.fastack < 255 {
                 seg.fastack += 1;
+                self.max_fastack = self.max_fastack.max(seg.fastack);
             }
         }
     }
 
-    /// 将接收到的数据段按 sn 顺序插入 rcv_buf
-    fn parse_data(&mut self, newseg: Segment) {
+    #[inline]
+    fn parse_data_slice(&mut self, header: KcpPacketHeader, payload: &[u8]) {
         if self.nrcv_buf >= self.rcv_wnd as usize {
             return;
         }
+        if let Some(back) = self.rcv_buf.back() {
+            let diff = timediff_u32(header.sn, back.kcp_packet.header.sn);
+            if diff == 0 {
+                return;
+            }
+            if diff > 0 {
+                let seg = Segment::new(KcpPacket::new_with_data(header, payload.to_vec()));
+                self.rcv_buf.push_back_clean(seg);
+                self.nrcv_buf += 1;
+                return;
+            }
+        }
         let mut insert_pos = 0;
         for (idx, seg) in self.rcv_buf.iter().enumerate().rev() {
-            let diff = self.timediff_u32(newseg.kcp_packet.header.sn, seg.kcp_packet.header.sn);
+            let diff = timediff_u32(header.sn, seg.kcp_packet.header.sn);
             if diff == 0 {
                 return;
             }
@@ -755,7 +904,29 @@ impl Kcp {
                 break;
             }
         }
-        self.rcv_buf.insert(insert_pos, newseg);
+        let seg = Segment::new(KcpPacket::new_with_data(header, payload.to_vec()));
+        self.rcv_buf.insert_clean(insert_pos, seg);
+        self.nrcv_buf += 1;
+    }
+
+    /// 将接收到的数据段按 sn 顺序插入 rcv_buf
+    #[allow(dead_code)]
+    fn parse_data(&mut self, newseg: Segment) {
+        if self.nrcv_buf >= self.rcv_wnd as usize {
+            return;
+        }
+        let mut insert_pos = 0;
+        for (idx, seg) in self.rcv_buf.iter().enumerate().rev() {
+            let diff = timediff_u32(newseg.kcp_packet.header.sn, seg.kcp_packet.header.sn);
+            if diff == 0 {
+                return;
+            }
+            if diff > 0 {
+                insert_pos = idx + 1;
+                break;
+            }
+        }
+        self.rcv_buf.insert_clean(insert_pos, newseg);
         self.nrcv_buf += 1;
     }
 
@@ -789,8 +960,12 @@ impl Kcp {
         let mut can_send = limit.saturating_sub(self.nsnd_buf);
         let mut lost = false;
 
+        if can_send > 0 && !self.snd_queue.is_empty() && !self.has_unsent {
+            self.first_unsent = self.nsnd_buf;
+            self.has_unsent = true;
+        }
         while can_send > 0 && !self.snd_queue.is_empty() {
-            let mut seg = self.snd_queue.pop_front().unwrap();
+            let mut seg = self.snd_queue.pop_front_clean().unwrap();
             self.nsnd_que -= 1;
             seg.kcp_packet.header.conv = self.conv;
             seg.kcp_packet.header.cmd = KcpCmd::Push;
@@ -802,7 +977,7 @@ impl Kcp {
             seg.rto = self.rx_rto;
             seg.fastack = 0;
             seg.xmit = 0;
-            self.snd_buf.push_back(seg);
+            self.snd_buf.push_back_clean(seg);
             self.nsnd_buf += 1;
             can_send -= 1;
         }
@@ -856,12 +1031,14 @@ impl Kcp {
         let current = self.current;
 
         // 整批死链校验必须先于数据输出，避免错误发生前发送部分批次。
-        if self.snd_buf.iter().any(|seg| {
-            seg.xmit > 0
-                && seg.xmit >= self.dead_link
-                && ((current as i32).wrapping_sub(seg.resendts as i32) >= 0
-                    || (self.fastresend > 0 && seg.fastack >= self.fastresend as u32))
-        }) {
+        if (self.snd_buf.dirty || self.max_xmit >= self.dead_link)
+            && self.snd_buf.iter().any(|seg| {
+                seg.xmit > 0
+                    && seg.xmit >= self.dead_link
+                    && ((current as i32).wrapping_sub(seg.resendts as i32) >= 0
+                        || (self.fastresend > 0 && seg.fastack >= self.fastresend as u32))
+            })
+        {
             return Err(KcpError::IoError(
                 "Connection lost due to too many retransmissions".to_string(),
             ));
@@ -869,37 +1046,54 @@ impl Kcp {
 
         // 普通模式仅在首次重传期限中保留额外余量，后续期限由退避后的 RTO 决定。
         let rtomin = if self.nodelay { 0 } else { (self.rx_rto / 8).max(1) };
+        let len = self.snd_buf.len();
+        let fast_due = self.fastresend > 0 && self.max_fastack >= self.fastresend as u32;
+        let rto_due = self.min_resendts_lb.is_none_or(|m| timediff_u64(current, m) >= 0);
+        let start_idx = if !self.snd_buf.dirty && !fast_due && !rto_due {
+            self.first_unsent.min(len)
+        } else {
+            self.snd_buf.dirty = true;
+            0
+        };
 
-        for idx in 0..self.snd_buf.len() {
-            let seg = self.snd_buf.get_mut(idx).unwrap();
-            let (xmit, resendts, rto, is_lost) = if seg.xmit == 0 {
-                (1, current.wrapping_add(seg.rto).wrapping_add(rtomin), seg.rto, false)
-            // 两个重传条件必须互斥：超时重传优先，同一段每轮最多发送一次。
-            } else if (current as i32).wrapping_sub(seg.resendts as i32) >= 0 {
-                let new_rto = if self.nodelay {
-                    seg.rto.saturating_add(seg.rto / 2).min(IKCP_RTO_MAX)
+        let mut new_min_resendts = None;
+        let mut new_max_xmit = 0u32;
+        let mut new_max_fastack = 0u32;
+
+        for idx in start_idx..len {
+            let (mut header, xmit, resendts, rto, is_lost) = {
+                let seg = self.snd_buf.get(idx).unwrap();
+                let (xmit, resendts, rto, is_lost) = if seg.xmit == 0 {
+                    (1, current.wrapping_add(seg.rto).wrapping_add(rtomin), seg.rto, false)
+                } else if (current as i32).wrapping_sub(seg.resendts as i32) >= 0 {
+                    let new_rto = if self.nodelay {
+                        seg.rto.saturating_add(seg.rto / 2).min(IKCP_RTO_MAX)
+                    } else {
+                        seg.rto.saturating_add(seg.rto.max(self.rx_rto)).min(IKCP_RTO_MAX)
+                    };
+                    (seg.xmit + 1, current.wrapping_add(new_rto), new_rto, true)
+                } else if self.fastresend > 0 && seg.fastack >= self.fastresend as u32 {
+                    (seg.xmit + 1, current.wrapping_add(seg.rto), seg.rto, true)
                 } else {
-                    seg.rto.saturating_add(seg.rto.max(self.rx_rto)).min(IKCP_RTO_MAX)
+                    if start_idx == 0 {
+                        new_min_resendts = min_ts(new_min_resendts, seg.resendts);
+                        new_max_xmit = new_max_xmit.max(seg.xmit);
+                        new_max_fastack = new_max_fastack.max(seg.fastack);
+                    }
+                    continue;
                 };
-                (seg.xmit + 1, current.wrapping_add(new_rto), new_rto, true)
-            // fastresend == 0 表示关闭快速重传（normal_mode 的默认值）。
-            // 若不判 0，`fastack >= 0` 恒真，每个在途段每轮都被当作丢包重发，
-            // 并把 is_lost 置位，使 cwnd 每轮都被砸回 1。
-            } else if self.fastresend > 0 && seg.fastack >= self.fastresend as u32 {
-                (seg.xmit + 1, current.wrapping_add(seg.rto), seg.rto, true)
-            } else {
-                continue;
+                (seg.kcp_packet.header, xmit, resendts, rto, is_lost)
             };
-            let mut header = seg.kcp_packet.header;
             header.conv = self.conv;
             header.cmd = KcpCmd::Push;
-            header.len = seg.kcp_packet.data.len() as u32;
-            let mut data = Vec::with_capacity(IKCP_OVERHEAD + seg.kcp_packet.data.len());
+            let payload_len = self.snd_buf.get(idx).unwrap().kcp_packet.data.len();
+            header.len = payload_len as u32;
+            let mut data = Vec::with_capacity(IKCP_OVERHEAD + payload_len);
             data.extend_from_slice(&header.encode_array());
-            data.extend_from_slice(&seg.kcp_packet.data);
+            data.extend_from_slice(&self.snd_buf.get(idx).unwrap().kcp_packet.data);
             self.send_packet(data).await?;
             // await 取消或报错时保留原状态，只提交已成功输出的段。
-            let seg = self.snd_buf.get_mut(idx).unwrap();
+            let seg = self.snd_buf.get_mut_clean(idx).unwrap();
             seg.xmit = xmit;
             seg.resendts = resendts;
             seg.rto = rto;
@@ -912,6 +1106,29 @@ impl Kcp {
                 self.cwnd = 1;
                 self.incr = 0;
             }
+            if start_idx == 0 {
+                new_min_resendts = min_ts(new_min_resendts, resendts);
+                new_max_xmit = new_max_xmit.max(xmit);
+                new_max_fastack = new_max_fastack.max(seg.fastack);
+            } else {
+                self.min_resendts_lb = min_ts(self.min_resendts_lb, resendts);
+                self.max_xmit = self.max_xmit.max(xmit);
+                self.max_fastack = self.max_fastack.max(seg.fastack);
+                self.first_unsent = idx + 1;
+            }
+        }
+
+        if start_idx == 0 {
+            self.min_resendts_lb = new_min_resendts;
+            self.resend_exact = true;
+            self.has_unsent = false;
+            self.first_unsent = len;
+            self.max_xmit = new_max_xmit;
+            self.max_fastack = new_max_fastack;
+            self.snd_buf.dirty = false;
+        } else {
+            self.has_unsent = false;
+            self.first_unsent = self.snd_buf.len();
         }
 
         Ok(())
@@ -934,14 +1151,43 @@ impl Kcp {
             self.updated = true;
             self.ts_flush = self.current;
         }
-        let flush_due = self.timediff_u64(self.current, self.ts_flush) >= 0;
-        let retransmit_due = self
-            .snd_buf
-            .iter()
-            .any(|seg| seg.xmit == 0 || self.timediff_u64(self.current, seg.resendts) >= 0);
-        if flush_due || retransmit_due || self.probe & IKCP_ASK_SEND != 0 {
+        let flush_due = timediff_u64(self.current, self.ts_flush) >= 0;
+        let probe_due = (self.probe & IKCP_ASK_SEND) != 0;
+        if !flush_due && !probe_due {
+            if self.snd_buf.is_empty() {
+                return Ok(());
+            }
+            if !self.snd_buf.dirty
+                && !self.has_unsent
+                && self.min_resendts_lb.is_none_or(|m| timediff_u64(current, m) < 0)
+            {
+                return Ok(());
+            }
+        }
+        let retransmit_due = if flush_due || probe_due {
+            false
+        } else if !self.snd_buf.dirty {
+            self.has_unsent || self.min_resendts_lb.is_some_and(|m| timediff_u64(current, m) >= 0)
+        } else {
+            self.snd_buf.iter().any(|seg| seg.xmit == 0 || timediff_u64(current, seg.resendts) >= 0)
+        };
+        if flush_due || retransmit_due || probe_due {
             if flush_due {
                 self.ts_flush = self.current.wrapping_add(self.interval);
+            }
+            // 空闲快捷路径：无队列、无确认、无探测且无需更新/清除探测状态时免进入 flush
+            let probe_idle = if self.rmt_wnd == 0 {
+                self.probe_wait > 0 && timediff_u64(current, self.ts_probe) < 0
+            } else {
+                self.probe_wait == 0 && self.ts_probe == 0
+            };
+            if self.snd_queue.is_empty()
+                && self.snd_buf.is_empty()
+                && self.acklist.is_empty()
+                && self.probe == 0
+                && probe_idle
+            {
+                return Ok(());
             }
             self.flush().await?;
         }
@@ -954,25 +1200,31 @@ impl Kcp {
     pub fn check(&self, current: u64) -> u64 {
         let mut ts_flush = self.ts_flush;
         if !self.snd_queue.is_empty() || !self.snd_buf.is_empty() {
-            for seg in self.snd_buf.iter() {
-                let diff = self.timediff_u64(seg.resendts, current);
-                if diff < 0 {
-                    return current;
+            if !self.snd_buf.dirty && self.resend_exact && !self.has_unsent {
+                if let Some(min_ts) = self.min_resendts_lb {
+                    let diff = timediff_u64(min_ts, current);
+                    if diff < 0 {
+                        return current;
+                    }
+                    if diff < timediff_u64(ts_flush, current) {
+                        ts_flush = min_ts;
+                    }
                 }
-                if diff < self.timediff_u64(ts_flush, current) {
-                    ts_flush = seg.resendts;
+            } else {
+                for seg in self.snd_buf.iter() {
+                    let diff = timediff_u64(seg.resendts, current);
+                    if diff < 0 {
+                        return current;
+                    }
+                    if diff < timediff_u64(ts_flush, current) {
+                        ts_flush = seg.resendts;
+                    }
                 }
             }
         }
         if (self.probe & IKCP_ASK_SEND) != 0 {
             return current;
         }
-        // 等待窗口探测时，下次唤醒应落在 ts_probe 而非定期 flush，
-        // 否则调用方会按 flush 间隔空转，探测退避失去意义。
-        //
-        // 但这只适用于「没有在途段待重传」的情形：零窗口往往正是由窗口内的
-        // 段塞满对端造成的，此时 snd_buf 里段的 resendts 通常早于 ts_probe，
-        // 直接返回 ts_probe 会让调用方睡过重传期限，连接被拖慢到探测退避的粒度。
         if self.rmt_wnd == 0
             && self.ts_probe > 0
             && self.nsnd_buf == 0
@@ -981,7 +1233,7 @@ impl Kcp {
         {
             return self.ts_probe;
         }
-        if self.timediff_u64(ts_flush, current) > 0 { ts_flush } else { current }
+        if timediff_u64(ts_flush, current) > 0 { ts_flush } else { current }
     }
 
     /// 将 rcv_buf 中有序的段（sn 连续）移入 rcv_queue，更新 rcv_nxt
@@ -991,9 +1243,9 @@ impl Kcp {
             if seg.kcp_packet.header.sn != self.rcv_nxt || self.nrcv_que >= self.rcv_wnd as usize {
                 break;
             }
-            let seg = self.rcv_buf.pop_front().unwrap();
+            let seg = self.rcv_buf.pop_front_clean().unwrap();
             self.nrcv_buf -= 1;
-            self.rcv_queue.push_back(seg);
+            self.rcv_queue.push_back_clean(seg);
             self.nrcv_que += 1;
             self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
         }
