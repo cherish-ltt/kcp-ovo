@@ -4,7 +4,6 @@
 //! 包含流模式（Stream Mode）支持：流模式下所有分片 frg=0，
 //! 接收端按 sn 顺序连续拼接字节交付，无消息边界，不受 255 分片限制。
 
-use std::collections::VecDeque;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -294,8 +293,9 @@ pub struct Kcp {
     pub rcv_buf: KcpDeque,
 
     // ACK
-    /// ACK 列表（待发送的确认序列号）
-    acklist: VecDeque<u32>,
+    /// ACK 列表（待发送的确认序列号）与已发送游标
+    acklist: Vec<u32>,
+    ack_head: usize,
     acknowledged: AckSet,
 
     // snd_buf O(1) 快速路径缓存（`!snd_buf.dirty` 时有效）
@@ -397,7 +397,8 @@ impl Kcp {
             rcv_queue: KcpDeque::new(),
             snd_buf: KcpDeque::new(),
             rcv_buf: KcpDeque::new(),
-            acklist: VecDeque::with_capacity(16),
+            acklist: Vec::with_capacity(16),
+            ack_head: 0,
             acknowledged: AckSet::new(),
             min_resendts_lb: None,
             resend_exact: true,
@@ -462,8 +463,11 @@ impl Kcp {
     }
 
     #[cfg(feature = "stream")]
+    #[inline]
     pub(crate) fn is_drained(&self) -> bool {
-        self.waitsnd() == 0 && self.acklist.is_empty() && self.probe & IKCP_ASK_TELL == 0
+        self.waitsnd() == 0
+            && self.ack_head >= self.acklist.len()
+            && self.probe & IKCP_ASK_TELL == 0
     }
 
     // ========== 辅助函数 ==========
@@ -483,7 +487,9 @@ impl Kcp {
     /// 将 rcv_buf 中有序的段移入 rcv_queue，并更新 window probe
     #[inline]
     fn move_rcv_buf_and_probe(&mut self) {
-        self.move_rcv_buf_to_queue();
+        if !self.rcv_buf.is_empty() {
+            self.move_rcv_buf_to_queue();
+        }
         if self.nrcv_que < self.rcv_wnd as usize {
             self.probe |= IKCP_ASK_TELL;
         }
@@ -608,14 +614,14 @@ impl Kcp {
             Err(KcpError::IncompleteData(IncompleteDataType::PayloadErr)) => {
                 let mut expected = self.rcv_queue.front().unwrap().kcp_packet.header.frg;
                 if expected == u8::MAX {
-                    self.rcv_queue.pop_front();
+                    self.rcv_queue.pop_front_clean();
                     self.nrcv_que -= 1;
                 } else {
                     while let Some(seg) = self.rcv_queue.front() {
                         if seg.kcp_packet.header.frg != expected {
                             break;
                         }
-                        self.rcv_queue.pop_front();
+                        self.rcv_queue.pop_front_clean();
                         self.nrcv_que -= 1;
                         expected = expected.saturating_sub(1);
                     }
@@ -628,7 +634,7 @@ impl Kcp {
         if self.rcv_queue.len() == 1
             || (!self.stream_mode && self.rcv_queue.front().unwrap().kcp_packet.header.frg == 0)
         {
-            let seg = self.rcv_queue.pop_front().unwrap();
+            let seg = self.rcv_queue.pop_front_clean().unwrap();
             self.nrcv_que -= 1;
             self.move_rcv_buf_and_probe();
             if !self.stream_mode && seg.kcp_packet.data.len() != peeksize {
@@ -638,7 +644,7 @@ impl Kcp {
         }
         let mut buf = Vec::with_capacity(peeksize);
         // 流模式读取所有 segment，非流模式读取到 frg==0
-        while let Some(seg) = self.rcv_queue.pop_front() {
+        while let Some(seg) = self.rcv_queue.pop_front_clean() {
             buf.extend_from_slice(&seg.kcp_packet.data);
             self.nrcv_que -= 1;
             if !self.stream_mode && seg.kcp_packet.header.frg == 0 {
@@ -714,7 +720,7 @@ impl Kcp {
                 if timediff_u32(header.sn, self.rcv_nxt.wrapping_add(self.rcv_wnd as u32)) >= 0 {
                     return Ok(());
                 }
-                self.acklist.push_back(header.sn);
+                self.acklist.push(header.sn);
                 let diff = timediff_u32(header.sn, self.rcv_nxt);
                 if diff < 0 {
                     return Ok(());
@@ -1019,9 +1025,14 @@ impl Kcp {
             self.send_control(KcpCmd::Wask, 0).await?;
             self.probe &= !IKCP_ASK_SEND;
         }
-        while let Some(&sn) = self.acklist.front() {
+        while self.ack_head < self.acklist.len() {
+            let sn = self.acklist[self.ack_head];
             self.send_control(KcpCmd::Ack, sn).await?;
-            self.acklist.pop_front();
+            self.ack_head += 1;
+        }
+        if self.ack_head > 0 {
+            self.acklist.clear();
+            self.ack_head = 0;
         }
         if need_wins {
             self.send_control(KcpCmd::Wins, 0).await?;
@@ -1181,9 +1192,14 @@ impl Kcp {
             } else {
                 self.probe_wait == 0 && self.ts_probe == 0
             };
+            let buf_idle = self.snd_buf.is_empty()
+                || (!self.snd_buf.dirty
+                    && !self.has_unsent
+                    && self.min_resendts_lb.is_none_or(|m| timediff_u64(current, m) < 0)
+                    && !(self.fastresend > 0 && self.max_fastack >= self.fastresend as u32));
             if self.snd_queue.is_empty()
-                && self.snd_buf.is_empty()
-                && self.acklist.is_empty()
+                && buf_idle
+                && self.ack_head >= self.acklist.len()
                 && self.probe == 0
                 && probe_idle
             {
@@ -1228,7 +1244,7 @@ impl Kcp {
         if self.rmt_wnd == 0
             && self.ts_probe > 0
             && self.nsnd_buf == 0
-            && self.acklist.is_empty()
+            && self.ack_head >= self.acklist.len()
             && self.probe == 0
         {
             return self.ts_probe;
@@ -1778,8 +1794,8 @@ mod tests {
         assert!(!*sent_ack.lock().unwrap(), "此时还没有待确认的 ACK");
 
         // Add acks to acklist (simulating input coming in) and set probe for Wask
-        kcp.acklist.push_back(42);
-        kcp.acklist.push_back(99);
+        kcp.acklist.push(42);
+        kcp.acklist.push(99);
         // Also ensure probe is set and timing condition met
         kcp.probe |= IKCP_ASK_SEND;
         kcp.ts_probe = now - 1000; // past due

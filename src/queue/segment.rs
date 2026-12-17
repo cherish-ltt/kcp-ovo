@@ -26,35 +26,42 @@ pub struct Segment {
 
 impl Segment {
     /// 创建新的数据段，发送相关字段初始化为 0
+    #[inline]
     pub fn new(kcp_packet: KcpPacket) -> Self {
         Self { resendts: 0, rto: 0, fastack: 0, xmit: 0, kcp_packet }
     }
 
+    #[inline]
     pub fn new_with_header_and_data(header: KcpPacketHeader, data: &[u8]) -> KcpResult<Self> {
         Ok(Self::new(KcpPacket::from_header_and_data(header, data)?))
     }
 
     /// 获取段的总大小（包含头部）
+    #[inline]
     pub fn size(&self) -> usize {
         IKCP_OVERHEAD + self.kcp_packet.data.len()
     }
 
     /// 检查段是否为空（无数据载荷）
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.kcp_packet.data.is_empty()
     }
 
     /// 借用载荷；需要独立所有权时使用 `to_vec()`。
+    #[inline]
     pub fn get_data(&self) -> &[u8] {
         &self.kcp_packet.data
     }
 
     /// 取conv
+    #[inline]
     pub fn get_conv(&self) -> u32 {
         self.kcp_packet.header.conv
     }
 
     /// 取cmd
+    #[inline]
     pub fn get_cmd(&self) -> KcpCmd {
         self.kcp_packet.header.cmd
     }
