@@ -64,10 +64,39 @@ async fn resolve_addresses<A: ToSocketAddrs + Send + 'static>(
 }
 
 async fn send_udp(socket: &UdpSocket, data: &[u8], wait: Duration) -> KcpResult<usize> {
-    timeout(wait, socket.send(data))
-        .await
-        .map_err(|_| KcpError::IoError("UDP output timed out".to_string()))?
-        .map_err(KcpError::from)
+    match socket.try_send(data) {
+        Ok(n) => Ok(n),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => timeout(wait, socket.send(data))
+            .await
+            .map_err(|_| KcpError::IoError("UDP output timed out".to_string()))?
+            .map_err(KcpError::from),
+        Err(e) => Err(KcpError::from(e)),
+    }
+}
+
+/// 批量消费立即可用的发送命令；遇到 Drain 屏障时挂起并保留。返回 true 表示需要终止循环。
+fn drain_send_commands(
+    kcp: &mut Kcp,
+    rx: &mut Receiver<SendCommand>,
+    pending: &mut Option<oneshot::Sender<()>>,
+) -> bool {
+    for _ in 0..64 {
+        match rx.try_recv() {
+            Ok(SendCommand::Data(data)) => {
+                if let Err(e) = kcp.send(&data) {
+                    error!("send data err:{}", e);
+                    return true;
+                }
+            },
+            Ok(SendCommand::Drain(reply)) => {
+                *pending = Some(reply);
+                break;
+            },
+            Err(mpsc::error::TryRecvError::Empty) => break,
+            Err(mpsc::error::TryRecvError::Disconnected) => return true,
+        }
+    }
+    false
 }
 
 /// Stream配置
@@ -239,6 +268,26 @@ impl KcpStream {
                                 if let Err(e) = kcp.input(&buf[..size]) {
                                     error!("kcp input err:{}", e);
                                 }
+                                for _ in 0..63 {
+                                    match socket.try_recv(&mut buf) {
+                                        Ok(n) => {
+                                            if let Err(e) = kcp.input(&buf[..n]) {
+                                                error!("kcp input err:{}", e);
+                                            }
+                                        }
+                                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                        Err(e) => {
+                                            error!("socket err:{}", e);
+                                            return;
+                                        }
+                                    }
+                                }
+                                if kcp.has_immediate_output()
+                                    && let Err(e) = kcp.flush_now(current_millis()).await
+                                {
+                                    error!("kcp flush err:{}", e);
+                                    break;
+                                }
                             }
                             Err(e) => {
                                 error!("socket err:{}", e);
@@ -254,6 +303,15 @@ impl KcpStream {
                             Some(SendCommand::Data(data)) => {
                                 if let Err(e) = kcp.send(&data) {
                                     error!("send data err:{}", e);
+                                    break;
+                                }
+                                if drain_send_commands(&mut kcp, &mut data_rx, &mut pending) {
+                                    break;
+                                }
+                                if kcp.has_immediate_output()
+                                    && let Err(e) = kcp.flush_now(current_millis()).await
+                                {
+                                    error!("kcp flush err:{}", e);
                                     break;
                                 }
                             }
@@ -536,141 +594,171 @@ impl KcpListener {
                         }
                     }
                     result = socket.recv_from(&mut buf) => {
-                        match result {
-                            Ok((size, addr)) => {
-                                let mut packet = &buf[..size];
-                                let Ok((header, payload)) = KcpPacketHeader::from_bytes(&mut packet) else { continue };
-                                if payload.len() != header.len as usize { continue; }
+                        let mut first = result;
+                        for batch_idx in 0..64 {
+                            let (size, addr) = match first {
+                                Ok(pair) => pair,
+                                Err(e) if batch_idx > 0 && e.kind() == io::ErrorKind::WouldBlock => break,
+                                Err(e) => {
+                                    error!("socket.recv_from err: {}", e);
+                                    return;
+                                }
+                            };
+                            let mut packet = &buf[..size];
+                            if let Ok((header, payload)) = KcpPacketHeader::from_bytes(&mut packet)
+                                && payload.len() == header.len as usize
+                            {
                                 match clients_clone.get_mut(&addr) {
                                     Some(mut client) => {
-                                        if client.conv != header.conv { continue; }
-                                        client.last_active = Instant::now();
-                                        let data = buf[..size].to_vec();
-                                        let sender = client.data_tx.clone();
-                                        if let Err(e) = sender.try_send(data) {
-                                            warn!("listener packet queue: {}", e);
+                                        if client.conv == header.conv {
+                                            client.last_active = Instant::now();
+                                            if let Err(e) = client.data_tx.try_send(buf[..size].to_vec()) {
+                                                warn!("listener packet queue: {}", e);
+                                            }
                                         }
                                     }
-                                    None => {
-                                        if clients_clone.len() >= max_sessions { continue; }
+                                    None if clients_clone.len() < max_sessions => {
                                         let id = next_id;
                                         next_id = next_id.wrapping_add(1);
-                                        // 新链接进入
-                                        let Ok(mut kcp) = Kcp::new(0, kcp_config.clone()) else {
-                                            error!("Kcp create failed");
-                                            continue;
-                                        };
-                                        let (data_tx, mut data_rx) = mpsc::channel::<Vec<u8>>(CHANNEL_SIZE);
-                                        let (send_tx, mut send_rx) = mpsc::channel::<SendCommand>(CHANNEL_SIZE);
-                                        let diagnostics = Diagnostics::new(&kcp);
-                                        let worker_diagnostics = diagnostics.clone();
-                                        let session = Lifecycle::new();
-                                        let stopped = StopGuard(session.clone());
-                                        let received = Lifecycle::new();
-                                        let receiver_validity = received.clone();
+                                        if let Ok(mut kcp) = Kcp::new(0, kcp_config.clone()) {
+                                            let (data_tx, mut data_rx) = mpsc::channel::<Vec<u8>>(CHANNEL_SIZE);
+                                            let (send_tx, mut send_rx) = mpsc::channel::<SendCommand>(CHANNEL_SIZE);
+                                            let diagnostics = Diagnostics::new(&kcp);
+                                            let worker_diagnostics = diagnostics.clone();
+                                            let session = Lifecycle::new();
+                                            let stopped = StopGuard(session.clone());
+                                            let received = Lifecycle::new();
+                                            let receiver_validity = received.clone();
+                                            let udp_tx_inner = udp_tx_clone.clone();
+                                            let recv_tx_inner = recv_tx_clone.clone();
 
-                                        kcp.set_output(move |data| {
-                                            let udp_tx_clone = udp_tx_clone.clone();
-                                            async move {
-                                                let len = data.len();
-                                                let (sent, completed) = oneshot::channel();
-                                                udp_tx_clone.send((data, addr, id, sent))
-                                                    .await
-                                                    .map_err(|_e| KcpError::IoError("send data fail".to_string()))?;
-                                                completed.await.map_err(|_| KcpError::IoError("UDP output stopped".to_string()))?;
-                                                Ok(len)
-                                            }
-                                        });
-                                        let main_handle = tokio::spawn(async move {
-                                            let _stopped = stopped;
-                                            let mut interval = interval(config.update_interval);
-                                            let mut pending = None;
-                                            loop{
-                                                worker_diagnostics.update(&kcp);
-                                                finish_drain(&kcp, &mut pending, &_stopped.0);
-                                                let readable = match kcp.peeksize() {
-                                                    Ok(_) => true,
-                                                    Err(KcpError::IncompleteData(IncompleteDataType::PayloadErr)) => {
-                                                        if let Err(e) = kcp.recv() {
-                                                            error!("listener kcp recv err:{}", e);
-                                                        }
-                                                        continue;
-                                                    }
-                                                    Err(_) => false,
-                                                };
-                                                tokio::select! {
-                                                    permit = recv_tx_clone.reserve(), if readable => {
-                                                        let Ok(permit) = permit else { break };
-                                                        match kcp.recv() {
-                                                            Ok(data) => {
-                                                                permit.send(ReceivedMessage {
-                                                                    data, addr, valid: receiver_validity.clone(),
-                                                                });
+                                            kcp.set_output(move |data| {
+                                                let udp_tx_clone = udp_tx_inner.clone();
+                                                async move {
+                                                    let len = data.len();
+                                                    let (sent, completed) = oneshot::channel();
+                                                    udp_tx_clone.send((data, addr, id, sent))
+                                                        .await
+                                                        .map_err(|_e| KcpError::IoError("send data fail".to_string()))?;
+                                                    completed.await.map_err(|_| KcpError::IoError("UDP output stopped".to_string()))?;
+                                                    Ok(len)
+                                                }
+                                            });
+                                            let main_handle = tokio::spawn(async move {
+                                                let _stopped = stopped;
+                                                let mut interval = interval(config.update_interval);
+                                                let mut pending = None;
+                                                loop {
+                                                    worker_diagnostics.update(&kcp);
+                                                    finish_drain(&kcp, &mut pending, &_stopped.0);
+                                                    let readable = match kcp.peeksize() {
+                                                        Ok(_) => true,
+                                                        Err(KcpError::IncompleteData(IncompleteDataType::PayloadErr)) => {
+                                                            if let Err(e) = kcp.recv() {
+                                                                error!("listener kcp recv err:{}", e);
                                                             }
-                                                            Err(e) => error!("listener kcp recv err:{}", e),
-                                                        }
-                                                    }
-                                                    _ = interval.tick() => {
-                                                        if let Err(e) = kcp.update(current_millis()).await {
-                                                            error!("kcp update err:{}", e);
-                                                            break;
-                                                        }
-                                                    }
-                                                    result = data_rx.recv() => {
-                                                        match result {
-                                                            Some(data) => {
-                                                                match kcp.input(&data) {
-                                                                    Ok(_) => debug!("listener kcp input data success"),
-                                                                    Err(e) => error!("listener kcp input data err:{}", e),
+                                                            continue;
+                                                        },
+                                                        Err(_) => false,
+                                                    };
+                                                    tokio::select! {
+                                                        permit = recv_tx_inner.reserve(), if readable => {
+                                                            let Ok(permit) = permit else { break };
+                                                            match kcp.recv() {
+                                                                Ok(data) => {
+                                                                    permit.send(ReceivedMessage {
+                                                                        data, addr, valid: receiver_validity.clone(),
+                                                                    });
                                                                 }
+                                                                Err(e) => error!("listener kcp recv err:{}", e),
                                                             }
-                                                            None => break,
                                                         }
-                                                    }
-                                                    _ = async { pending.as_mut().unwrap().closed().await }, if pending.is_some() => {
-                                                        pending = None;
-                                                    }
-                                                    result = send_rx.recv(), if pending.is_none() => {
-                                                        match result {
-                                                            Some(SendCommand::Data(data)) => {
-                                                                if let Err(e) = kcp.send(&data) {
-                                                                    error!("listener send data err:{}", e);
-                                                                    break;
-                                                                }
+                                                        _ = interval.tick() => {
+                                                            if let Err(e) = kcp.update(current_millis()).await {
+                                                                error!("kcp update err:{}", e);
+                                                                break;
                                                             }
-                                                            Some(SendCommand::Drain(reply)) => pending = Some(reply),
-                                                            None => break,
+                                                        }
+                                                        result = data_rx.recv() => {
+                                                            match result {
+                                                                Some(data) => {
+                                                                    if let Err(e) = kcp.input(&data) {
+                                                                        error!("listener kcp input data err:{}", e);
+                                                                    } else {
+                                                                        debug!("listener kcp input data success");
+                                                                    }
+                                                                    for _ in 0..63 {
+                                                                        match data_rx.try_recv() {
+                                                                            Ok(more) => {
+                                                                                if let Err(e) = kcp.input(&more) {
+                                                                                    error!("listener kcp input data err:{}", e);
+                                                                                }
+                                                                            }
+                                                                            Err(mpsc::error::TryRecvError::Empty) => break,
+                                                                            Err(mpsc::error::TryRecvError::Disconnected) => return,
+                                                                        }
+                                                                    }
+                                                                    if kcp.has_immediate_output()
+                                                                        && let Err(e) = kcp.flush_now(current_millis()).await
+                                                                    {
+                                                                        error!("listener kcp flush err:{}", e);
+                                                                        break;
+                                                                    }
+                                                                }
+                                                                None => break,
+                                                            }
+                                                        }
+                                                        _ = async { pending.as_mut().unwrap().closed().await }, if pending.is_some() => {
+                                                            pending = None;
+                                                        }
+                                                        result = send_rx.recv(), if pending.is_none() => {
+                                                            match result {
+                                                                Some(SendCommand::Data(data)) => {
+                                                                    if let Err(e) = kcp.send(&data) {
+                                                                        error!("listener send data err:{}", e);
+                                                                        break;
+                                                                    }
+                                                                    if drain_send_commands(&mut kcp, &mut send_rx, &mut pending) {
+                                                                        break;
+                                                                    }
+                                                                    if kcp.has_immediate_output()
+                                                                        && let Err(e) = kcp.flush_now(current_millis()).await
+                                                                    {
+                                                                        error!("listener kcp flush err:{}", e);
+                                                                        break;
+                                                                    }
+                                                                }
+                                                                Some(SendCommand::Drain(reply)) => pending = Some(reply),
+                                                                None => break,
+                                                            }
                                                         }
                                                     }
                                                 }
+                                            });
+
+                                            if let Err(e) = data_tx.try_send(buf[..size].to_vec()) {
+                                                warn!("listener packet queue: {}", e);
                                             }
-                                        });
-
-                                        let data = buf[..size].to_vec();
-                                        let sender = data_tx.clone();
-                                        if let Err(e) = sender.try_send(data) {
-                                            warn!("listener packet queue: {}", e);
+                                            let client = Clinet {
+                                                addr,
+                                                main_handle,
+                                                data_tx,
+                                                sender: KcpSender { channel: send_tx, lifecycle: session, mss },
+                                                received,
+                                                conv: header.conv,
+                                                id,
+                                                last_active: Instant::now(),
+                                                diagnostics,
+                                            };
+                                            let _ = _stopped.0.with_open(|| clients_clone.insert(addr, client));
+                                        } else {
+                                            error!("Kcp create failed");
                                         }
-
-                                        let client = Clinet {
-                                            addr,
-                                            main_handle,
-                                            data_tx,
-                                            sender: KcpSender { channel: send_tx, lifecycle: session, mss },
-                                            received,
-                                            conv: header.conv,
-                                            id,
-                                            last_active: Instant::now(),
-                                            diagnostics,
-                                        };
-                                        let _ = _stopped.0.with_open(|| clients_clone.insert(addr, client));
                                     }
+                                    None => {}
                                 }
                             }
-                            Err(e) => {
-                                error!("socket.recv_from err: {}", e);
-                                break;
-                            }
+                            first = socket.try_recv_from(&mut buf);
                         }
                     }
                 }

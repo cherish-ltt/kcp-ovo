@@ -470,6 +470,35 @@ impl Kcp {
             && self.probe & IKCP_ASK_TELL == 0
     }
 
+    #[cfg(feature = "stream")]
+    #[inline]
+    pub(crate) fn has_immediate_output(&self) -> bool {
+        if self.ack_head < self.acklist.len()
+            || (self.probe & IKCP_ASK_SEND) != 0
+            || self.has_unsent
+        {
+            return true;
+        }
+        if !self.snd_queue.is_empty() {
+            let window = if self.peer_seen { self.snd_wnd.min(self.rmt_wnd) as usize } else { 1 };
+            let limit = if self.nocwnd { window } else { window.min(self.cwnd as usize) };
+            if limit > self.nsnd_buf {
+                return true;
+            }
+        }
+        self.fastresend > 0 && self.max_fastack >= self.fastresend as u32
+    }
+
+    #[cfg(feature = "stream")]
+    pub(crate) async fn flush_now(&mut self, current: u64) -> KcpResult<()> {
+        self.current = current;
+        if !self.updated {
+            self.updated = true;
+            self.ts_flush = current.wrapping_add(self.interval);
+        }
+        self.flush().await
+    }
+
     // ========== 辅助函数 ==========
 
     /// 计算 32 位时间戳差值（支持回绕）
