@@ -1,3 +1,4 @@
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,7 +7,7 @@ use dashmap::DashMap;
 use log::error;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc::Sender, oneshot};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 use super::Clinet;
 use super::lifecycle::Lifecycle;
@@ -18,25 +19,50 @@ pub(super) struct ReceivedMessage {
     pub(super) valid: Arc<Lifecycle>,
 }
 
-pub(super) type UdpOutput = (Vec<u8>, SocketAddr, u64, oneshot::Sender<()>);
+/// 会话直发 UDP 输出上下文，持有所属会话生命周期与身份标识。
+#[derive(Clone)]
+pub(super) struct SessionOutput {
+    pub(super) clients: Arc<DashMap<SocketAddr, Clinet>>,
+    pub(super) session: Arc<Lifecycle>,
+    pub(super) socket: Arc<UdpSocket>,
+    pub(super) addr: SocketAddr,
+    pub(super) id: u64,
+}
 
-// 仅在监听器主任务中调用，保证实际 UDP 输出与单会话回收串行完成。
-pub(super) async fn send_output(
-    clients: &DashMap<SocketAddr, Clinet>,
-    socket: &UdpSocket,
-    (data, addr, id, sent): UdpOutput,
-) {
-    if !clients.get(&addr).is_some_and(|client| client.id == id) {
-        return;
-    }
-    match timeout(Duration::from_millis(100), socket.send_to(&data, addr)).await {
-        Ok(Ok(_)) => {
-            let _ = sent.send(());
-        },
-        result => {
-            error!("socket.send_to err: {:?}", result);
-            clients.remove_if(&addr, |_, client| client.id == id);
-        },
+impl SessionOutput {
+    /// 由会话工作任务直接发送 UDP 报文；通过 `session.with_open` 与回收互斥，关闭后绝不补发。
+    pub(super) async fn send(&self, data: &[u8]) -> KcpResult<usize> {
+        match self.session.with_open(|| self.socket.try_send_to(data, self.addr))? {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {},
+            Err(e) => {
+                error!("socket.send_to err: {:?}", e);
+                self.clients.remove_if(&self.addr, |_, client| client.id == self.id);
+                return Err(KcpError::from(e));
+            },
+        }
+        let deadline = Instant::now() + Duration::from_millis(100);
+        loop {
+            let remain = deadline.saturating_duration_since(Instant::now());
+            match timeout(remain, self.socket.writable()).await {
+                Ok(Ok(())) => {
+                    match self.session.with_open(|| self.socket.try_send_to(data, self.addr))? {
+                        Ok(n) => return Ok(n),
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
+                        Err(e) => {
+                            error!("socket.send_to err: {:?}", e);
+                            self.clients.remove_if(&self.addr, |_, client| client.id == self.id);
+                            return Err(KcpError::from(e));
+                        },
+                    }
+                },
+                result => {
+                    error!("socket.send_to err: {:?}", result);
+                    self.clients.remove_if(&self.addr, |_, client| client.id == self.id);
+                    return Err(KcpError::IoError("UDP output stopped".to_string()));
+                },
+            }
+        }
     }
 }
 
@@ -261,36 +287,52 @@ mod tests {
     #[tokio::test]
     async fn queued_udp_output_is_discarded_after_close_and_address_reuse() {
         timeout(Duration::from_secs(2), async {
-            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
             let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let addr = peer.local_addr().unwrap();
-            let clients = DashMap::new();
-            clients.insert(addr, client(addr, 1).0);
-            let (output, mut queued) = mpsc::channel(2);
-            let (sent, completed) = oneshot::channel();
-            send_output(&clients, &socket, (b"before close".to_vec(), addr, 1, sent)).await;
-            completed.await.unwrap();
+            let clients = Arc::new(DashMap::new());
+            let first_session = {
+                let (c, _) = client(addr, 1);
+                let life = c.sender.lifecycle.clone();
+                clients.insert(addr, c);
+                life
+            };
+            let first_out = SessionOutput {
+                clients: clients.clone(),
+                session: first_session,
+                socket: socket.clone(),
+                addr,
+                id: 1,
+            };
+            assert_eq!(first_out.send(b"before close").await.unwrap(), b"before close".len());
             let mut packet = [0; 1500];
             let size = peer.recv(&mut packet).await.unwrap();
             assert_eq!(&packet[..size], b"before close");
 
-            let (stale, old_completion) = oneshot::channel();
-            output.send((b"stale output".to_vec(), addr, 1, stale)).await.unwrap();
             let lifecycle = Lifecycle::new();
             let (completed, closed) = oneshot::channel();
             finish_close(&clients, &lifecycle, CloseRequest { addr, target: 1, completed });
             assert!(closed.await.unwrap());
-            clients.insert(addr, client(addr, 2).0);
-            let (current, current_completion) = oneshot::channel();
-            output.send((b"current output".to_vec(), addr, 2, current)).await.unwrap();
-            while let Ok(output) = queued.try_recv() {
-                send_output(&clients, &socket, output).await;
-            }
-            assert!(old_completion.await.is_err());
-            current_completion.await.unwrap();
+            let second_session = {
+                let (c, _) = client(addr, 2);
+                let life = c.sender.lifecycle.clone();
+                clients.insert(addr, c);
+                life
+            };
+            let second_out = SessionOutput {
+                clients: clients.clone(),
+                session: second_session,
+                socket: socket.clone(),
+                addr,
+                id: 2,
+            };
+            assert!(first_out.send(b"stale output").await.is_err());
+            assert_eq!(second_out.send(b"current output").await.unwrap(), b"current output".len());
             let size = peer.recv(&mut packet).await.unwrap();
             assert_eq!(&packet[..size], b"current output");
-            assert!(matches!(peer.try_recv(&mut packet), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+            assert!(
+                matches!(peer.try_recv(&mut packet), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+            );
         })
         .await
         .unwrap();

@@ -39,7 +39,7 @@ pub use diagnostics::KcpDiagnostics;
 use drain::{SendCommand, finish_drain};
 use lifecycle::{Lifecycle, StopGuard};
 pub use sender::{KcpListenerSender, KcpSender};
-use session::{CloseRequest, ReceivedMessage, UdpOutput, close_session, finish_close, send_output};
+use session::{CloseRequest, ReceivedMessage, SessionOutput, close_session, finish_close};
 
 pub const CHANNEL_SIZE: usize = 64;
 pub const BUFFER_SIZE: usize = u16::MAX as usize;
@@ -235,8 +235,12 @@ impl KcpStream {
             let mut interval = interval(config.update_interval);
             let mut buf = vec![0; BUFFER_SIZE];
             let mut pending = None;
+            let mut diag_dirty = true;
             loop {
-                worker_diagnostics.update(&kcp);
+                if diag_dirty {
+                    worker_diagnostics.update(&kcp);
+                    diag_dirty = false;
+                }
                 finish_drain(&kcp, &mut pending, &_stopped.0);
                 let readable = match kcp.peeksize() {
                     Ok(_) => true,
@@ -244,6 +248,7 @@ impl KcpStream {
                         if let Err(e) = kcp.recv() {
                             error!("kcp recv err:{}", e);
                         }
+                        diag_dirty = true;
                         continue;
                     },
                     Err(_) => false,
@@ -252,7 +257,10 @@ impl KcpStream {
                     permit = recv_tx.reserve(), if readable => {
                         let Ok(permit) = permit else { break };
                         match kcp.recv() {
-                            Ok(data) => { permit.send(data); }
+                            Ok(data) => {
+                                permit.send(data);
+                                diag_dirty = true;
+                            }
                             Err(e) => error!("kcp recv err:{}", e),
                         }
                     }
@@ -261,6 +269,7 @@ impl KcpStream {
                             error!("kcp update err:{}", e);
                             break;
                         }
+                        diag_dirty = true;
                     }
                     result = socket.recv(&mut buf) => {
                         match result {
@@ -288,6 +297,7 @@ impl KcpStream {
                                     error!("kcp flush err:{}", e);
                                     break;
                                 }
+                                diag_dirty = true;
                             }
                             Err(e) => {
                                 error!("socket err:{}", e);
@@ -314,6 +324,7 @@ impl KcpStream {
                                     error!("kcp flush err:{}", e);
                                     break;
                                 }
+                                diag_dirty = true;
                             }
                             Some(SendCommand::Drain(reply)) => pending = Some(reply),
                             None => break,
@@ -561,7 +572,6 @@ impl KcpListener {
         let stopped = StopGuard(lifecycle.clone());
         // 设置output回调
         let socket = Arc::new(socket);
-        let (udp_tx, mut udp_rx) = mpsc::channel::<UdpOutput>(CHANNEL_SIZE);
         let (recv_tx, recv_rx) = mpsc::channel::<ReceivedMessage>(CHANNEL_SIZE);
         let (close_tx, mut close_rx) = mpsc::channel::<CloseRequest>(CHANNEL_SIZE);
         let max_sessions = config.max_sessions;
@@ -573,10 +583,8 @@ impl KcpListener {
             let mut next_id = 0u64;
             let mut cleanup_interval = interval(idle_timeout.min(Duration::from_secs(1)));
             let clients_clone = clients_clone.clone();
-            let udp_tx_clone = udp_tx.clone();
             let recv_tx_clone = recv_tx.clone();
             loop {
-                let udp_tx_clone = udp_tx_clone.clone();
                 let recv_tx_clone = recv_tx_clone.clone();
                 tokio::select! {
                     Some(request) = close_rx.recv() => {
@@ -586,12 +594,6 @@ impl KcpListener {
                         clients_clone.retain(|_, client| {
                             !client.main_handle.is_finished() && client.last_active.elapsed() < idle_timeout
                         });
-                    }
-                    result = udp_rx.recv() => {
-                        match result {
-                            Some(output) => send_output(&clients_clone, &socket, output).await,
-                            None => warn!("udp_rx.recv none"),
-                        }
                     }
                     result = socket.recv_from(&mut buf) => {
                         let mut first = result;
@@ -629,27 +631,29 @@ impl KcpListener {
                                             let stopped = StopGuard(session.clone());
                                             let received = Lifecycle::new();
                                             let receiver_validity = received.clone();
-                                            let udp_tx_inner = udp_tx_clone.clone();
                                             let recv_tx_inner = recv_tx_clone.clone();
+                                            let output = SessionOutput {
+                                                clients: clients_clone.clone(),
+                                                session: session.clone(),
+                                                socket: socket.clone(),
+                                                addr,
+                                                id,
+                                            };
 
                                             kcp.set_output(move |data| {
-                                                let udp_tx_clone = udp_tx_inner.clone();
-                                                async move {
-                                                    let len = data.len();
-                                                    let (sent, completed) = oneshot::channel();
-                                                    udp_tx_clone.send((data, addr, id, sent))
-                                                        .await
-                                                        .map_err(|_e| KcpError::IoError("send data fail".to_string()))?;
-                                                    completed.await.map_err(|_| KcpError::IoError("UDP output stopped".to_string()))?;
-                                                    Ok(len)
-                                                }
+                                                let output = output.clone();
+                                                async move { output.send(&data).await }
                                             });
                                             let main_handle = tokio::spawn(async move {
                                                 let _stopped = stopped;
                                                 let mut interval = interval(config.update_interval);
                                                 let mut pending = None;
+                                                let mut diag_dirty = true;
                                                 loop {
-                                                    worker_diagnostics.update(&kcp);
+                                                    if diag_dirty {
+                                                        worker_diagnostics.update(&kcp);
+                                                        diag_dirty = false;
+                                                    }
                                                     finish_drain(&kcp, &mut pending, &_stopped.0);
                                                     let readable = match kcp.peeksize() {
                                                         Ok(_) => true,
@@ -657,6 +661,7 @@ impl KcpListener {
                                                             if let Err(e) = kcp.recv() {
                                                                 error!("listener kcp recv err:{}", e);
                                                             }
+                                                            diag_dirty = true;
                                                             continue;
                                                         },
                                                         Err(_) => false,
@@ -669,6 +674,7 @@ impl KcpListener {
                                                                     permit.send(ReceivedMessage {
                                                                         data, addr, valid: receiver_validity.clone(),
                                                                     });
+                                                                    diag_dirty = true;
                                                                 }
                                                                 Err(e) => error!("listener kcp recv err:{}", e),
                                                             }
@@ -678,6 +684,7 @@ impl KcpListener {
                                                                 error!("kcp update err:{}", e);
                                                                 break;
                                                             }
+                                                            diag_dirty = true;
                                                         }
                                                         result = data_rx.recv() => {
                                                             match result {
@@ -704,6 +711,7 @@ impl KcpListener {
                                                                         error!("listener kcp flush err:{}", e);
                                                                         break;
                                                                     }
+                                                                    diag_dirty = true;
                                                                 }
                                                                 None => break,
                                                             }
@@ -727,6 +735,7 @@ impl KcpListener {
                                                                         error!("listener kcp flush err:{}", e);
                                                                         break;
                                                                     }
+                                                                    diag_dirty = true;
                                                                 }
                                                                 Some(SendCommand::Drain(reply)) => pending = Some(reply),
                                                                 None => break,
