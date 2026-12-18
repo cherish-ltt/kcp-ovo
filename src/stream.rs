@@ -269,7 +269,13 @@ async fn run_kcp_actor<M, F>(
                 diag_dirty = true;
             }
             ok = source.recv_batch(&mut kcp) => {
-                if !ok || !flush_immediate(&mut kcp, &mut scratch, &mut ctx.sink).await { break; }
+                if !ok { break; }
+                let state = drain_readable(&mut kcp, &recv_tx, &ctx.wrap, &mut diag_dirty);
+                if !flush_immediate(&mut kcp, &mut scratch, &mut ctx.sink).await
+                    || state == DrainState::Closed
+                {
+                    break;
+                }
                 diag_dirty = true;
             }
             _ = async { pending.as_mut().unwrap().closed().await }, if pending.is_some() => {
@@ -406,15 +412,21 @@ impl KcpStream {
         })
     }
 
+    #[inline]
+    fn ensure_connected(&self) -> KcpResult<()> {
+        if !self.is_connected() {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "Not connected").into());
+        }
+        Ok(())
+    }
+
     /// 发送数据
     ///
     /// ```ignore
     /// stream.send(b"Hello")?;
     /// ```
     pub async fn send(&mut self, data: &[u8]) -> KcpResult<()> {
-        if !self.is_connected() {
-            return Err(io::Error::new(io::ErrorKind::NotConnected, "Not connected").into());
-        }
+        self.ensure_connected()?;
         self.data_sender.send(data).await
     }
 
@@ -428,9 +440,7 @@ impl KcpStream {
 
     /// 异步等待并接收一条消息。
     pub async fn recv(&mut self) -> KcpResult<Vec<u8>> {
-        if !self.is_connected() {
-            return Err(io::Error::new(io::ErrorKind::NotConnected, "Not connected").into());
-        }
+        self.ensure_connected()?;
         self.data_receiver
             .recv()
             .await
@@ -439,17 +449,13 @@ impl KcpStream {
 
     /// 尝试发送数据（非阻塞）
     pub fn try_send(&mut self, data: &[u8]) -> KcpResult<()> {
-        if !self.is_connected() {
-            return Err(io::Error::new(io::ErrorKind::NotConnected, "Not connected").into());
-        }
+        self.ensure_connected()?;
         self.data_sender.try_send(data)
     }
 
     /// 尝试接收数据（非阻塞）
     pub fn try_recv(&mut self) -> KcpResult<Vec<u8>> {
-        if !self.is_connected() {
-            return Err(io::Error::new(io::ErrorKind::NotConnected, "Not connected").into());
-        }
+        self.ensure_connected()?;
         self.data_receiver
             .try_recv()
             .map_err(|e| KcpError::IoError(format!("stream try recv err:{e}")))
@@ -676,6 +682,7 @@ impl KcpListener {
                         });
                     }
                     result = socket.recv_from(&mut buf) => {
+                        let batch_now = Instant::now();
                         let mut first = result;
                         for batch_idx in 0..64 {
                             let (size, addr) = match first {
@@ -692,7 +699,7 @@ impl KcpListener {
                             {
                                 match clients_clone.get_mut(&addr) {
                                     Some(mut client) if client.conv == header.conv => {
-                                        client.last_active = Instant::now();
+                                        client.last_active = batch_now;
                                         if let Err(e) = client.data_tx.try_send(buf[..size].to_vec()) {
                                             warn!("listener packet queue: {}", e);
                                         }

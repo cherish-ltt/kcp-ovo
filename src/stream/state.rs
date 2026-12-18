@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -65,16 +66,22 @@ impl Diagnostics {
 
 pub(super) struct Lifecycle {
     open: Mutex<bool>,
+    open_flag: AtomicBool,
     stopped: Notify,
 }
 
 impl Lifecycle {
     pub(super) fn new() -> Arc<Self> {
-        Arc::new(Self { open: Mutex::new(true), stopped: Notify::new() })
+        Arc::new(Self {
+            open: Mutex::new(true),
+            open_flag: AtomicBool::new(true),
+            stopped: Notify::new(),
+        })
     }
 
+    #[inline]
     pub(super) fn is_open(&self) -> bool {
-        *self.open.lock().expect("lifecycle lock poisoned")
+        self.open_flag.load(Ordering::Acquire)
     }
 
     pub(super) fn try_is_open(&self) -> KcpResult<bool> {
@@ -94,6 +101,7 @@ impl Lifecycle {
 
     pub(super) fn close(&self) {
         *self.open.lock().expect("lifecycle lock poisoned") = false;
+        self.open_flag.store(false, Ordering::Release);
         self.stopped.notify_waiters();
     }
 

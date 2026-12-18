@@ -139,12 +139,14 @@ pub(super) struct SessionOutput {
 impl SessionOutput {
     /// 由会话工作任务直接发送 UDP 报文；通过 `session.with_open` 与回收互斥，关闭后绝不补发。
     pub(super) async fn send(&self, data: &[u8]) -> KcpResult<usize> {
-        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut deadline = None;
         loop {
             match self.session.with_open(|| self.socket.try_send_to(data, self.addr))? {
                 Ok(n) => return Ok(n),
                 Err(e) if is_transient_send_err(&e) => {
-                    let remain = deadline.saturating_duration_since(Instant::now());
+                    let dl = *deadline
+                        .get_or_insert_with(|| Instant::now() + Duration::from_millis(100));
+                    let remain = dl.saturating_duration_since(Instant::now());
                     if remain.is_zero()
                         || (e.kind() == ErrorKind::WouldBlock
                             && !matches!(timeout(remain, self.socket.writable()).await, Ok(Ok(()))))
