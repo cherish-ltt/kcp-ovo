@@ -8,7 +8,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc::{Sender, error::TrySendError};
 use tokio::sync::oneshot;
 
-use super::state::{Lifecycle, SendCommand, drain};
+use super::state::{Lifecycle, SendCommand, drain, stopped};
 use super::{Clinet, send_with_retry};
 use crate::core::kcp::Kcp;
 use crate::{KcpError, KcpResult};
@@ -62,18 +62,11 @@ impl KcpSender {
     pub(super) async fn enqueue(&self, command: SendCommand) -> KcpResult<()> {
         match self.channel.try_reserve() {
             Ok(permit) => self.lifecycle.with_open(|| permit.send(command)),
-            Err(TrySendError::Closed(_)) => {
-                Err(KcpError::IoError("send worker stopped".to_string()))
-            },
+            Err(TrySendError::Closed(_)) => Err(stopped("send worker stopped")),
             Err(TrySendError::Full(_)) => {
-                tokio::select! {
-                    biased;
-                    () = self.lifecycle.closed() => Err(KcpError::IoError("send worker stopped".to_string())),
-                    permit = self.channel.reserve() => {
-                        let permit = permit.map_err(|_| KcpError::IoError("send worker stopped".to_string()))?;
-                        self.lifecycle.with_open(|| permit.send(command))
-                    }
-                }
+                let permit =
+                    self.lifecycle.reserve_open(&self.channel, "send worker stopped").await?;
+                self.lifecycle.with_open(|| permit.send(command))
             },
         }
     }
@@ -165,20 +158,10 @@ pub(super) async fn close_session(
 ) -> KcpResult<bool> {
     lifecycle.with_open(|| ())?;
     let Some(target) = target else { return Ok(false) };
-    let (completed, mut result) = oneshot::channel();
-    tokio::select! {
-        biased;
-        () = lifecycle.closed() => return Err(KcpError::IoError("listener stopped".to_string())),
-        permit = sender.reserve() => {
-            let permit = permit.map_err(|_| KcpError::IoError("listener stopped".to_string()))?;
-            lifecycle.with_open(|| permit.send(CloseRequest { addr, target, completed }))?;
-        }
-    }
-    tokio::select! {
-        biased;
-        result = &mut result => result.map_err(|_| KcpError::IoError("listener stopped".to_string())),
-        () = lifecycle.closed() => result.try_recv().map_err(|_| KcpError::IoError("listener stopped".to_string())),
-    }
+    let (completed, result) = oneshot::channel();
+    let permit = lifecycle.reserve_open(&sender, "listener stopped").await?;
+    lifecycle.with_open(|| permit.send(CloseRequest { addr, target, completed }))?;
+    lifecycle.await_reply(result, "listener stopped").await
 }
 
 pub(super) fn finish_close(

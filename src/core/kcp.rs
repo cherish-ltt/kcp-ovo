@@ -54,10 +54,9 @@ impl AckSet {
     #[inline]
     fn contains(&self, sn: u32) -> bool {
         self.len != 0
-            && match self.slot(sn) {
-                Some((w, m)) => (self.bits[w] & m) != 0,
-                None => self.overflow.contains(&sn),
-            }
+            && self
+                .slot(sn)
+                .map_or_else(|| self.overflow.contains(&sn), |(w, m)| (self.bits[w] & m) != 0)
     }
 
     #[inline]
@@ -65,17 +64,14 @@ impl AckSet {
         if self.len == 0 {
             self.base = sn & !63;
         }
-        match self.slot(sn) {
-            Some((w, m)) if (self.bits[w] & m) == 0 => {
+        if let Some((w, m)) = self.slot(sn) {
+            if (self.bits[w] & m) == 0 {
                 self.bits[w] |= m;
                 self.len += 1;
-            },
-            Some(_) => {},
-            None if !self.overflow.contains(&sn) => {
-                self.overflow.push(sn);
-                self.len += 1;
-            },
-            None => {},
+            }
+        } else if !self.overflow.contains(&sn) {
+            self.overflow.push(sn);
+            self.len += 1;
         }
     }
 
@@ -84,18 +80,14 @@ impl AckSet {
         if self.len == 0 {
             return;
         }
-        match self.slot(sn) {
-            Some((w, m)) if (self.bits[w] & m) != 0 => {
+        if let Some((w, m)) = self.slot(sn) {
+            if (self.bits[w] & m) != 0 {
                 self.bits[w] &= !m;
                 self.len -= 1;
-            },
-            Some(_) => {},
-            None => {
-                if let Some(pos) = self.overflow.iter().position(|&x| x == sn) {
-                    self.overflow.swap_remove(pos);
-                    self.len -= 1;
-                }
-            },
+            }
+        } else if let Some(pos) = self.overflow.iter().position(|&x| x == sn) {
+            self.overflow.swap_remove(pos);
+            self.len -= 1;
         }
     }
 }
@@ -204,19 +196,12 @@ impl FrameOutput for CallbackSink {
         }
         let mut invoker = output.0.as_mut();
         invoker.as_mut().start(data);
-        PollSend { invoker, done: false }.await?;
-        Ok(())
+        PollSend { invoker, done: false }.await.map(|_| ())
     }
 }
 
 #[cfg(feature = "stream")]
-struct DirectSink<'a, S> {
-    scratch: &'a mut Vec<u8>,
-    sender: &'a mut S,
-}
-
-#[cfg(feature = "stream")]
-impl<S: DirectSender> FrameOutput for DirectSink<'_, S> {
+impl<S: DirectSender> FrameOutput for (&mut Vec<u8>, &mut S) {
     #[inline]
     async fn send_frame(
         &mut self,
@@ -225,13 +210,13 @@ impl<S: DirectSender> FrameOutput for DirectSink<'_, S> {
         payload: &[u8],
     ) -> KcpResult<()> {
         if payload.is_empty() {
-            self.sender.send(&header).await?;
+            self.1.send(&header).await?;
         } else {
-            self.scratch.clear();
-            self.scratch.reserve(IKCP_OVERHEAD + payload.len());
-            self.scratch.extend_from_slice(&header);
-            self.scratch.extend_from_slice(payload);
-            self.sender.send(self.scratch).await?;
+            self.0.clear();
+            self.0.reserve(IKCP_OVERHEAD + payload.len());
+            self.0.extend_from_slice(&header);
+            self.0.extend_from_slice(payload);
+            self.1.send(self.0).await?;
         }
         Ok(())
     }
@@ -427,45 +412,28 @@ impl Kcp {
     }
 
     #[cfg(feature = "stream")]
-    pub(crate) async fn flush_direct<S: DirectSender>(
+    pub(crate) async fn flush_or_update<S: DirectSender>(
         &mut self,
         current: u64,
+        force: bool,
         scratch: &mut Vec<u8>,
         sender: &mut S,
     ) -> KcpResult<()> {
-        let mut sink = DirectSink { scratch, sender };
-        self.flush_with_ts(current, &mut sink).await
-    }
-
-    #[cfg(feature = "stream")]
-    async fn flush_with_ts<S: FrameOutput>(&mut self, current: u64, sink: &mut S) -> KcpResult<()> {
-        self.current = current;
-        if !self.updated {
-            self.updated = true;
-            self.ts_flush = current.wrapping_add(self.interval);
-        }
-        self.flush_with(sink).await
-    }
-
-    #[cfg(feature = "stream")]
-    pub(crate) async fn update_direct<S: DirectSender>(
-        &mut self,
-        current: u64,
-        scratch: &mut Vec<u8>,
-        sender: &mut S,
-    ) -> KcpResult<()> {
-        if !self.should_flush_on_update(current) {
+        if force {
+            self.current = current;
+            if !self.updated {
+                self.updated = true;
+                self.ts_flush = current.wrapping_add(self.interval);
+            }
+        } else if !self.should_flush_on_update(current) {
             return Ok(());
         }
-        let mut sink = DirectSink { scratch, sender };
-        self.flush_with(&mut sink).await
+        self.flush_with(&mut (scratch, sender)).await
     }
 
     #[inline]
     fn move_rcv_buf_and_probe(&mut self) {
-        if !self.rcv_buf.is_empty() {
-            self.move_rcv_buf_to_queue();
-        }
+        self.move_rcv_buf_to_queue();
         if self.nrcv_que < self.rcv_wnd as usize {
             self.probe |= IKCP_ASK_TELL;
         }
@@ -561,30 +529,27 @@ impl Kcp {
             },
             result => result?,
         };
-        if self.rcv_queue.len() == 1
+        let data = if self.rcv_queue.len() == 1
             || (!self.stream_mode && self.rcv_queue.front().unwrap().kcp_packet.header.frg == 0)
         {
-            let seg = self.rcv_queue.inner.pop_front().unwrap();
             self.nrcv_que -= 1;
-            self.move_rcv_buf_and_probe();
-            if !self.stream_mode && seg.kcp_packet.data.len() != peeksize {
-                return Err(KcpError::IncompleteData(IncompleteDataType::PayloadErr));
+            self.rcv_queue.inner.pop_front().unwrap().kcp_packet.data
+        } else {
+            let mut buf = Vec::with_capacity(peeksize);
+            while let Some(seg) = self.rcv_queue.inner.pop_front() {
+                buf.extend_from_slice(&seg.kcp_packet.data);
+                self.nrcv_que -= 1;
+                if !self.stream_mode && seg.kcp_packet.header.frg == 0 {
+                    break;
+                }
             }
-            return Ok(seg.kcp_packet.data);
-        }
-        let mut buf = Vec::with_capacity(peeksize);
-        while let Some(seg) = self.rcv_queue.inner.pop_front() {
-            buf.extend_from_slice(&seg.kcp_packet.data);
-            self.nrcv_que -= 1;
-            if !self.stream_mode && seg.kcp_packet.header.frg == 0 {
-                break;
-            }
-        }
+            buf
+        };
         self.move_rcv_buf_and_probe();
-        if !self.stream_mode && buf.len() != peeksize {
+        if !self.stream_mode && data.len() != peeksize {
             return Err(KcpError::IncompleteData(IncompleteDataType::PayloadErr));
         }
-        Ok(buf)
+        Ok(data)
     }
 
     /// 解析并处理单个底层数据包
@@ -607,15 +572,14 @@ impl Kcp {
         self.rmt_wnd = header.wnd;
         self.peer_seen = true;
 
+        let una_valid = timediff_u32(header.una, self.snd_una) > 0
+            && timediff_u32(self.snd_nxt, header.una) >= 0;
         match header.cmd {
             KcpCmd::Ack => {
                 if !self.acknowledged.contains(header.sn) {
                     let idx = self.find_snd_buf(header.sn);
                     if self.parse_ack_at(idx) {
-                        let will_pop = timediff_u32(header.una, self.snd_una) > 0
-                            && timediff_u32(self.snd_nxt, header.una) >= 0
-                            && timediff_u32(header.una, header.sn) > 0;
-                        if !will_pop {
+                        if !(una_valid && timediff_u32(header.una, header.sn) > 0) {
                             self.acknowledged.insert(header.sn);
                             if let Some(i) = idx
                                 && let Some(seg) = self.snd_buf.inner.get_mut(i)
@@ -641,31 +605,25 @@ impl Kcp {
                 if diff < 0 {
                     return Ok(());
                 }
+                let make = || Segment::new(KcpPacket::new_with_data(header, buf.to_vec()));
                 if diff == 0
                     && self.nrcv_que < self.rcv_wnd as usize
                     && self.rcv_buf.front().is_none_or(|s| s.kcp_packet.header.sn != header.sn)
                 {
-                    let seg = Segment::new(KcpPacket::new_with_data(header, buf.to_vec()));
-                    self.rcv_queue.inner.push_back(seg);
+                    self.rcv_queue.inner.push_back(make());
                     self.nrcv_que += 1;
                     self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
-                    if !self.rcv_buf.is_empty() {
-                        self.move_rcv_buf_to_queue();
-                    }
                 } else {
-                    self.insert_rcv_buf(header.sn, |_| {
-                        Segment::new(KcpPacket::new_with_data(header, buf.to_vec()))
-                    });
-                    self.move_rcv_buf_to_queue();
+                    self.insert_rcv_buf(header.sn, |_| make());
                 }
+                self.move_rcv_buf_to_queue();
             },
             KcpCmd::Wask => self.probe |= IKCP_ASK_TELL,
             KcpCmd::Wins => {},
         }
 
         // 确认只由合法范围 [snd_una, snd_nxt] 内的 una 驱动，防止伪造 una 越界清空在途段。
-        if timediff_u32(header.una, self.snd_una) > 0 && timediff_u32(self.snd_nxt, header.una) >= 0
-        {
+        if una_valid {
             self.parse_una(header.una);
             let inc = if (self.cwnd as u32) < self.ssthresh {
                 self.mss as u64
@@ -871,20 +829,18 @@ impl Kcp {
             can_send -= 1;
         }
 
-        if self.rmt_wnd == 0 {
-            if self.probe_wait == 0 {
-                self.probe_wait = IKCP_PROBE_INIT;
-                self.ts_probe = self.current + self.probe_wait;
-                self.probe |= IKCP_ASK_SEND;
-            } else if timediff_u64(self.current, self.ts_probe) >= 0 {
-                self.probe_wait = self.probe_wait.max(IKCP_PROBE_INIT);
-                self.probe_wait = (self.probe_wait + self.probe_wait / 2).min(IKCP_PROBE_LIMIT);
-                self.ts_probe = self.current + self.probe_wait;
-                self.probe |= IKCP_ASK_SEND;
-            }
-        } else {
+        if self.rmt_wnd != 0 {
             self.ts_probe = 0;
             self.probe_wait = 0;
+        } else if self.probe_wait == 0 || timediff_u64(self.current, self.ts_probe) >= 0 {
+            self.probe_wait = if self.probe_wait == 0 {
+                IKCP_PROBE_INIT
+            } else {
+                let w = self.probe_wait.max(IKCP_PROBE_INIT);
+                (w + w / 2).min(IKCP_PROBE_LIMIT)
+            };
+            self.ts_probe = self.current + self.probe_wait;
+            self.probe |= IKCP_ASK_SEND;
         }
 
         if (self.probe & IKCP_ASK_SEND) != 0 {

@@ -94,7 +94,7 @@ impl Lifecycle {
     pub(super) fn with_open<T>(&self, commit: impl FnOnce() -> T) -> KcpResult<T> {
         let open = self.open.lock().expect("lifecycle lock poisoned");
         if !*open {
-            return Err(KcpError::IoError("send worker stopped".to_string()));
+            return Err(stopped("send worker stopped"));
         }
         Ok(commit())
     }
@@ -113,6 +113,30 @@ impl Lifecycle {
             stopped.await;
         }
     }
+
+    pub(super) async fn reserve_open<'a, T>(
+        &self,
+        tx: &'a tokio::sync::mpsc::Sender<T>,
+        msg: &str,
+    ) -> KcpResult<tokio::sync::mpsc::Permit<'a, T>> {
+        tokio::select! {
+            biased;
+            () = self.closed() => Err(stopped(msg)),
+            permit = tx.reserve() => permit.map_err(|_| stopped(msg)),
+        }
+    }
+
+    pub(super) async fn await_reply<T>(
+        &self,
+        mut rx: oneshot::Receiver<T>,
+        msg: &str,
+    ) -> KcpResult<T> {
+        tokio::select! {
+            biased;
+            res = &mut rx => res.map_err(|_| stopped(msg)),
+            () = self.closed() => rx.try_recv().map_err(|_| stopped(msg)),
+        }
+    }
 }
 
 pub(super) struct StopGuard(pub(super) Arc<Lifecycle>);
@@ -128,16 +152,16 @@ pub(super) enum SendCommand {
     Drain(oneshot::Sender<()>),
 }
 
+pub(super) fn stopped(msg: &str) -> KcpError {
+    KcpError::IoError(msg.to_string())
+}
+
 pub(super) async fn drain(sender: KcpResult<KcpSender>, wait: Duration) -> KcpResult<()> {
     let sender = sender?;
-    let (reply, mut completed) = oneshot::channel();
+    let (reply, completed) = oneshot::channel();
     timeout(wait, async {
         sender.enqueue(SendCommand::Drain(reply)).await?;
-        tokio::select! {
-            biased;
-            result = &mut completed => result.map_err(|_| KcpError::IoError("send worker stopped".to_string())),
-            () = sender.lifecycle.closed() => completed.try_recv().map_err(|_| KcpError::IoError("send worker stopped".to_string())),
-        }
+        sender.lifecycle.await_reply(completed, "send worker stopped").await
     })
     .await
     .map_err(|_| KcpError::TimedOut)?
@@ -148,9 +172,8 @@ pub(super) fn finish_drain(
     pending: &mut Option<oneshot::Sender<()>>,
     lifecycle: &Lifecycle,
 ) {
-    if pending.as_ref().is_some_and(|reply| reply.is_closed() || kcp.is_drained()) {
-        let reply = pending.take().unwrap();
-        let _ = lifecycle.with_open(|| reply.send(()));
+    if pending.as_ref().is_some_and(|r| r.is_closed() || kcp.is_drained()) {
+        let _ = lifecycle.with_open(|| pending.take().unwrap().send(()));
     }
 }
 

@@ -10,7 +10,7 @@ use std::time::Duration;
 use dashmap::DashMap;
 use log::{error, warn};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc::{self, Receiver, Sender};
+use tokio::sync::mpsc::{self, Permit, Receiver, Sender};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, interval, timeout};
@@ -26,7 +26,7 @@ mod state;
 use handle::{CloseRequest, ReceivedMessage, SessionOutput, close_session, finish_close};
 pub use handle::{KcpListenerSender, KcpSender};
 pub use state::KcpDiagnostics;
-use state::{Diagnostics, Lifecycle, SendCommand, StopGuard, finish_drain};
+use state::{Diagnostics, Lifecycle, SendCommand, StopGuard, finish_drain, stopped};
 
 pub const CHANNEL_SIZE: usize = 64;
 pub const BUFFER_SIZE: usize = u16::MAX as usize;
@@ -49,9 +49,11 @@ async fn resolve_addresses<A: ToSocketAddrs + Send + 'static>(
         .map_err(io::Error::other)??)
 }
 
-#[inline]
-pub(super) fn is_transient_send_err(e: &io::Error) -> bool {
-    e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(55)
+fn validate_interval(interval: Duration) -> KcpResult<()> {
+    if interval.is_zero() {
+        return Err(KcpError::InvalidConfig("update_interval must be non-zero".to_string()));
+    }
+    Ok(())
 }
 
 pub(super) async fn send_with_retry(
@@ -59,35 +61,27 @@ pub(super) async fn send_with_retry(
     wait: Duration,
     mut attempt: impl FnMut() -> KcpResult<io::Result<usize>>,
 ) -> KcpResult<usize> {
-    match attempt()? {
-        Ok(n) => Ok(n),
-        Err(mut err) if is_transient_send_err(&err) => {
-            let deadline = Instant::now() + wait;
-            loop {
-                let remain = deadline.saturating_duration_since(Instant::now());
-                if remain.is_zero() {
-                    return Err(KcpError::IoError("UDP output timed out".to_string()));
-                }
-                if err.kind() == io::ErrorKind::WouldBlock {
-                    timeout(remain, socket.writable())
-                        .await
-                        .map_err(|_| KcpError::IoError("UDP output timed out".to_string()))??;
-                } else {
-                    tokio::task::yield_now().await;
-                }
-                match attempt()? {
-                    Ok(n) => return Ok(n),
-                    Err(next) if is_transient_send_err(&next) => err = next,
-                    Err(next) => return Err(KcpError::from(next)),
-                }
-            }
-        },
-        Err(e) => Err(KcpError::from(e)),
+    let mut deadline = None;
+    loop {
+        let err = match attempt()? {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(55) => e,
+            Err(e) => return Err(e.into()),
+        };
+        let remain = deadline
+            .get_or_insert_with(|| Instant::now() + wait)
+            .saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            return Err(stopped("UDP output timed out"));
+        }
+        if err.kind() == io::ErrorKind::WouldBlock {
+            timeout(remain, socket.writable())
+                .await
+                .map_err(|_| stopped("UDP output timed out"))??;
+        } else {
+            tokio::task::yield_now().await;
+        }
     }
-}
-
-async fn send_udp(socket: &UdpSocket, data: &[u8], wait: Duration) -> KcpResult<usize> {
-    send_with_retry(socket, wait, || Ok(socket.try_send(data))).await
 }
 
 enum PacketSource {
@@ -106,9 +100,12 @@ impl PacketSource {
                             if let Err(e) = kcp.input(&buf[..n]) {
                                 error!("kcp input err:{}", e);
                             }
+                            if i == 63 {
+                                break;
+                            }
                             res = socket.try_recv(buf);
                         },
-                        Err(e) if i > 0 && e.kind() == io::ErrorKind::WouldBlock => return true,
+                        Err(e) if i > 0 && e.kind() == io::ErrorKind::WouldBlock => break,
                         Err(e) => {
                             error!("socket err:{}", e);
                             return false;
@@ -118,17 +115,17 @@ impl PacketSource {
                 true
             },
             Self::Channel(rx) => {
-                let Some(pkt) = rx.recv().await else { return false };
-                let mut next = Ok(pkt);
-                for _ in 0..64 {
-                    match next {
-                        Ok(pkt) => {
-                            if let Err(e) = kcp.input(&pkt) {
-                                error!("listener kcp input data err:{}", e);
-                            }
-                            next = rx.try_recv();
-                        },
-                        Err(mpsc::error::TryRecvError::Empty) => return true,
+                let Some(mut pkt) = rx.recv().await else { return false };
+                for i in 0..64 {
+                    if let Err(e) = kcp.input(&pkt) {
+                        error!("listener kcp input data err:{}", e);
+                    }
+                    if i == 63 {
+                        break;
+                    }
+                    match rx.try_recv() {
+                        Ok(next) => pkt = next,
+                        Err(mpsc::error::TryRecvError::Empty) => break,
                         Err(mpsc::error::TryRecvError::Disconnected) => return false,
                     }
                 }
@@ -141,6 +138,10 @@ impl PacketSource {
 enum UdpSink {
     Client(Arc<UdpSocket>, Duration),
     Session(SessionOutput),
+}
+
+async fn send_udp(socket: &UdpSocket, data: &[u8], wait: Duration) -> KcpResult<usize> {
+    send_with_retry(socket, wait, || Ok(socket.try_send(data))).await
 }
 
 impl DirectSender for UdpSink {
@@ -163,7 +164,7 @@ struct ActorCtx<F> {
 
 async fn flush_immediate(kcp: &mut Kcp, scratch: &mut Vec<u8>, sink: &mut UdpSink) -> bool {
     if kcp.has_immediate_output()
-        && let Err(e) = kcp.flush_direct(current_millis(), scratch, sink).await
+        && let Err(e) = kcp.flush_or_update(current_millis(), true, scratch, sink).await
     {
         error!("kcp flush err:{}", e);
         return false;
@@ -171,31 +172,34 @@ async fn flush_immediate(kcp: &mut Kcp, scratch: &mut Vec<u8>, sink: &mut UdpSin
     true
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DrainState {
-    Empty,
-    Backpressure,
-    Closed,
+fn deliver_one<M>(
+    kcp: &mut Kcp,
+    permit: Permit<'_, M>,
+    wrap: &impl Fn(Vec<u8>) -> M,
+    diag_dirty: &mut bool,
+) {
+    match kcp.recv() {
+        Ok(data) => {
+            permit.send(wrap(data));
+            *diag_dirty = true;
+        },
+        Err(e) => error!("kcp recv err:{}", e),
+    }
 }
 
+/// 返回 `Some(true)` 表示接收通道满需背压等待，`Some(false)` 表示暂无完整消息，`None` 表示接收端已关闭。
 fn drain_readable<M>(
     kcp: &mut Kcp,
     recv_tx: &Sender<M>,
     wrap: &impl Fn(Vec<u8>) -> M,
     diag_dirty: &mut bool,
-) -> DrainState {
+) -> Option<bool> {
     loop {
         match kcp.peeksize() {
             Ok(_) => match recv_tx.try_reserve() {
-                Ok(permit) => match kcp.recv() {
-                    Ok(data) => {
-                        permit.send(wrap(data));
-                        *diag_dirty = true;
-                    },
-                    Err(e) => error!("kcp recv err:{}", e),
-                },
-                Err(mpsc::error::TrySendError::Full(_)) => return DrainState::Backpressure,
-                Err(mpsc::error::TrySendError::Closed(_)) => return DrainState::Closed,
+                Ok(permit) => deliver_one(kcp, permit, wrap, diag_dirty),
+                Err(mpsc::error::TrySendError::Full(_)) => return Some(true),
+                Err(mpsc::error::TrySendError::Closed(_)) => return None,
             },
             Err(KcpError::IncompleteData(IncompleteDataType::PayloadErr)) => {
                 if let Err(e) = kcp.recv() {
@@ -203,18 +207,20 @@ fn drain_readable<M>(
                 }
                 *diag_dirty = true;
             },
-            Err(_) => return DrainState::Empty,
+            Err(_) => return Some(false),
         }
     }
 }
 
-fn drain_send_commands(
+fn apply_send_commands(
+    first: SendCommand,
     kcp: &mut Kcp,
     rx: &mut Receiver<SendCommand>,
     pending: &mut Option<oneshot::Sender<()>>,
 ) -> bool {
-    for _ in 0..64 {
-        match rx.try_recv() {
+    let mut cmd = Ok(first);
+    for i in 0..64 {
+        match cmd {
             Ok(SendCommand::Data(data)) => {
                 if let Err(e) = kcp.send(&data) {
                     error!("send data err:{}", e);
@@ -223,11 +229,15 @@ fn drain_send_commands(
             },
             Ok(SendCommand::Drain(reply)) => {
                 *pending = Some(reply);
-                break;
+                return false;
             },
-            Err(mpsc::error::TryRecvError::Empty) => break,
+            Err(mpsc::error::TryRecvError::Empty) => return false,
             Err(mpsc::error::TryRecvError::Disconnected) => return true,
         }
+        if i == 63 {
+            return false;
+        }
+        cmd = rx.try_recv();
     }
     false
 }
@@ -247,12 +257,7 @@ async fn run_kcp_actor<M, F>(
     let mut scratch = Vec::with_capacity(kcp.mtu as usize);
     let mut pending = None;
     let mut diag_dirty = true;
-    loop {
-        let readable = match drain_readable(&mut kcp, &recv_tx, &ctx.wrap, &mut diag_dirty) {
-            DrainState::Empty => false,
-            DrainState::Backpressure => true,
-            DrainState::Closed => break,
-        };
+    while let Some(readable) = drain_readable(&mut kcp, &recv_tx, &ctx.wrap, &mut diag_dirty) {
         if diag_dirty {
             ctx.diagnostics.update(&kcp);
             diag_dirty = false;
@@ -261,16 +266,10 @@ async fn run_kcp_actor<M, F>(
         tokio::select! {
             permit = recv_tx.reserve(), if readable => {
                 let Ok(permit) = permit else { break };
-                match kcp.recv() {
-                    Ok(data) => {
-                        permit.send((ctx.wrap)(data));
-                        diag_dirty = true;
-                    }
-                    Err(e) => error!("kcp recv err:{}", e),
-                }
+                deliver_one(&mut kcp, permit, &ctx.wrap, &mut diag_dirty);
             }
             _ = ticker.tick() => {
-                if let Err(e) = kcp.update_direct(current_millis(), &mut scratch, &mut ctx.sink).await {
+                if let Err(e) = kcp.flush_or_update(current_millis(), false, &mut scratch, &mut ctx.sink).await {
                     error!("kcp update err:{}", e);
                     break;
                 }
@@ -278,10 +277,8 @@ async fn run_kcp_actor<M, F>(
             }
             ok = source.recv_batch(&mut kcp) => {
                 if !ok { break; }
-                let state = drain_readable(&mut kcp, &recv_tx, &ctx.wrap, &mut diag_dirty);
-                if !flush_immediate(&mut kcp, &mut scratch, &mut ctx.sink).await
-                    || state == DrainState::Closed
-                {
+                let drained = drain_readable(&mut kcp, &recv_tx, &ctx.wrap, &mut diag_dirty);
+                if !flush_immediate(&mut kcp, &mut scratch, &mut ctx.sink).await || drained.is_none() {
                     break;
                 }
                 diag_dirty = true;
@@ -290,22 +287,13 @@ async fn run_kcp_actor<M, F>(
                 pending = None;
             }
             result = cmd_rx.recv(), if pending.is_none() => {
-                match result {
-                    Some(SendCommand::Data(data)) => {
-                        if let Err(e) = kcp.send(&data) {
-                            error!("send data err:{}", e);
-                            break;
-                        }
-                        if drain_send_commands(&mut kcp, &mut cmd_rx, &mut pending)
-                            || !flush_immediate(&mut kcp, &mut scratch, &mut ctx.sink).await
-                        {
-                            break;
-                        }
-                        diag_dirty = true;
-                    }
-                    Some(SendCommand::Drain(reply)) => pending = Some(reply),
-                    None => break,
+                let Some(cmd) = result else { break };
+                if apply_send_commands(cmd, &mut kcp, &mut cmd_rx, &mut pending)
+                    || !flush_immediate(&mut kcp, &mut scratch, &mut ctx.sink).await
+                {
+                    break;
                 }
+                diag_dirty = true;
             }
         }
     }
@@ -383,9 +371,7 @@ impl KcpStream {
         config: StreamConfig,
         kcp_config: KcpConfig,
     ) -> KcpResult<Self> {
-        if config.update_interval.is_zero() {
-            return Err(KcpError::InvalidConfig("update_interval must be non-zero".to_string()));
-        }
+        validate_interval(config.update_interval)?;
         let kcp = message_kcp(generate_conv(), kcp_config)?;
         let mss = kcp.mss as usize;
         let remote =
@@ -498,8 +484,7 @@ impl KcpStream {
 
 impl Drop for KcpStream {
     fn drop(&mut self) {
-        self.data_sender.lifecycle.close();
-        self.main_handle.abort();
+        let _ = self.close();
     }
 }
 
@@ -622,28 +607,20 @@ impl KcpListener {
         config: StreamConfig,
         kcp_config: KcpConfig,
     ) -> KcpResult<Self> {
-        if config.update_interval.is_zero() {
-            return Err(KcpError::InvalidConfig("update_interval must be non-zero".to_string()));
-        }
+        validate_interval(config.update_interval)?;
         if config.max_sessions == 0 || config.session_idle_timeout.is_zero() {
             return Err(KcpError::InvalidConfig("session limits must be non-zero".to_string()));
         }
         let mss = message_kcp(0, kcp_config.clone())?.mss as usize;
         let addresses = resolve_addresses(addr).await?;
-        let socket = UdpSocket::bind(addresses.as_slice())
-            .await
-            .map_err(|e| KcpError::IoError(e.to_string()))?;
-        let local_addr = socket.local_addr().map_err(|e| KcpError::IoError(e.to_string()))?;
+        let socket = UdpSocket::bind(addresses.as_slice()).await?;
+        let local_addr = socket.local_addr()?;
 
         let clients: Arc<DashMap<SocketAddr, Clinet>> = Arc::new(DashMap::new());
-        let clients_clone = clients.clone();
         let lifecycle = Lifecycle::new();
-        let stopped = StopGuard(lifecycle.clone());
         let socket = Arc::new(socket);
         let (recv_tx, recv_rx) = mpsc::channel::<ReceivedMessage>(CHANNEL_SIZE);
         let (close_tx, mut close_rx) = mpsc::channel::<CloseRequest>(CHANNEL_SIZE);
-        let max_sessions = config.max_sessions;
-        let idle_timeout = config.session_idle_timeout;
         let shared = ListenerSessionCtx {
             clients: clients.clone(),
             socket: socket.clone(),
@@ -661,19 +638,21 @@ impl KcpListener {
                     self.0.clear();
                 }
             }
-            let _stopped = stopped;
-            let _cleanup = Cleanup(clients_clone.clone());
+            let _stopped = StopGuard(shared.lifecycle.clone());
+            let _cleanup = Cleanup(shared.clients.clone());
             let mut buf = vec![0; BUFFER_SIZE];
             let mut next_id = 0u64;
-            let mut cleanup_interval = interval(idle_timeout.min(Duration::from_secs(1)));
+            let mut cleanup_interval =
+                interval(config.session_idle_timeout.min(Duration::from_secs(1)));
             loop {
                 tokio::select! {
                     Some(request) = close_rx.recv() => {
-                        finish_close(&clients_clone, &_stopped.0, request);
+                        finish_close(&shared.clients, &_stopped.0, request);
                     }
                     _ = cleanup_interval.tick() => {
-                        clients_clone.retain(|_, client| {
-                            !client.main_handle.is_finished() && client.last_active.elapsed() < idle_timeout
+                        shared.clients.retain(|_, client| {
+                            !client.main_handle.is_finished()
+                                && client.last_active.elapsed() < config.session_idle_timeout
                         });
                     }
                     result = socket.recv_from(&mut buf) => {
@@ -692,7 +671,7 @@ impl KcpListener {
                             if let Ok((header, payload)) = KcpPacketHeader::from_bytes(&mut packet)
                                 && payload.len() == header.len as usize
                             {
-                                match clients_clone.get_mut(&addr) {
+                                match shared.clients.get_mut(&addr) {
                                     Some(mut client) if client.conv == header.conv => {
                                         client.last_active = batch_now;
                                         if let Err(e) = client.data_tx.try_send(buf[..size].to_vec()) {
@@ -700,19 +679,21 @@ impl KcpListener {
                                         }
                                     }
                                     Some(_) => {}
-                                    None if clients_clone.len() < max_sessions => {
-                                        let id = next_id;
-                                        next_id = next_id.wrapping_add(1);
+                                    None if shared.clients.len() < config.max_sessions => {
                                         spawn_listener_session(
                                             addr,
                                             header.conv,
                                             buf[..size].to_vec(),
-                                            id,
+                                            next_id,
                                             &shared,
                                         );
+                                        next_id = next_id.wrapping_add(1);
                                     }
                                     None => {}
                                 }
+                            }
+                            if batch_idx == 63 {
+                                break;
                             }
                             first = socket.try_recv_from(&mut buf);
                         }
@@ -762,11 +743,17 @@ impl KcpListener {
         close_session(self.close_tx.clone(), self.lifecycle.clone(), addr, target)
     }
 
-    /// 发送消息到指定已连接对端
-    pub async fn send_to(&mut self, data: &[u8], addr: SocketAddr) -> KcpResult<()> {
+    #[inline]
+    fn ensure_open(&self) -> KcpResult<()> {
         if !self.lifecycle.is_open() {
             return Err(io::Error::new(io::ErrorKind::NotConnected, "Listener closed").into());
         }
+        Ok(())
+    }
+
+    /// 发送消息到指定已连接对端
+    pub async fn send_to(&mut self, data: &[u8], addr: SocketAddr) -> KcpResult<()> {
+        self.ensure_open()?;
         self.sender().send_to(data, addr).await
     }
 
@@ -786,9 +773,7 @@ impl KcpListener {
 
     /// 异步接收下一条来自任意客户端会话的消息及其来源地址
     pub async fn recv(&mut self) -> KcpResult<(Vec<u8>, SocketAddr)> {
-        if !self.lifecycle.is_open() {
-            return Err(io::Error::new(io::ErrorKind::NotConnected, "Listener closed").into());
-        }
+        self.ensure_open()?;
         while let Some(message) = self.recv_rx.recv().await {
             if let Ok(result) = message.valid.with_open(|| (message.data, message.addr)) {
                 return Ok(result);
@@ -800,9 +785,7 @@ impl KcpListener {
 
 impl Drop for KcpListener {
     fn drop(&mut self) {
-        self.lifecycle.close();
-        self.main_handle.abort();
-        self.clients.clear();
+        let _ = self.close();
     }
 }
 
