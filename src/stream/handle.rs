@@ -1,4 +1,3 @@
-use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,10 +7,9 @@ use log::error;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::{Sender, error::TrySendError};
 use tokio::sync::oneshot;
-use tokio::time::{Instant, timeout};
 
 use super::state::{Lifecycle, SendCommand, drain};
-use super::{Clinet, is_transient_send_err};
+use super::{Clinet, send_with_retry};
 use crate::core::kcp::Kcp;
 use crate::{KcpError, KcpResult};
 
@@ -139,33 +137,17 @@ pub(super) struct SessionOutput {
 impl SessionOutput {
     /// 由会话工作任务直接发送 UDP 报文；通过 `session.with_open` 与回收互斥，关闭后绝不补发。
     pub(super) async fn send(&self, data: &[u8]) -> KcpResult<usize> {
-        let mut deadline = None;
-        loop {
-            match self.session.with_open(|| self.socket.try_send_to(data, self.addr))? {
-                Ok(n) => return Ok(n),
-                Err(e) if is_transient_send_err(&e) => {
-                    let dl = *deadline
-                        .get_or_insert_with(|| Instant::now() + Duration::from_millis(100));
-                    let remain = dl.saturating_duration_since(Instant::now());
-                    if remain.is_zero()
-                        || (e.kind() == ErrorKind::WouldBlock
-                            && !matches!(timeout(remain, self.socket.writable()).await, Ok(Ok(()))))
-                    {
-                        error!("socket.send_to err: timed out or writable failed");
-                        self.clients.remove_if(&self.addr, |_, client| client.id == self.id);
-                        return Err(KcpError::IoError("UDP output stopped".to_string()));
-                    }
-                    if e.kind() != ErrorKind::WouldBlock {
-                        tokio::task::yield_now().await;
-                    }
-                },
-                Err(e) => {
-                    error!("socket.send_to err: {:?}", e);
-                    self.clients.remove_if(&self.addr, |_, client| client.id == self.id);
-                    return Err(KcpError::from(e));
-                },
-            }
+        let res = send_with_retry(&self.socket, Duration::from_millis(100), || {
+            self.session.with_open(|| self.socket.try_send_to(data, self.addr))
+        })
+        .await;
+        if let Err(ref e) = res
+            && self.session.is_open()
+        {
+            error!("socket.send_to err: {e}");
+            self.clients.remove_if(&self.addr, |_, client| client.id == self.id);
         }
+        res
     }
 }
 
@@ -222,20 +204,21 @@ pub(super) fn finish_close(
 #[cfg(test)]
 mod tests {
     use std::future::{Future, poll_fn};
+    use std::io::ErrorKind;
     use std::task::Poll;
 
     use tokio::sync::mpsc;
+    use tokio::time::{Instant, timeout};
 
     use super::*;
     use crate::KcpConfig;
+    use crate::stream::KcpListener;
     use crate::stream::state::{Diagnostics, finish_drain};
-    use crate::stream::{KcpListener, StreamConfig};
 
-    fn client(addr: SocketAddr, id: u64) -> (Clinet, mpsc::Receiver<SendCommand>) {
+    fn client(_addr: SocketAddr, id: u64) -> (Clinet, mpsc::Receiver<SendCommand>) {
         let (data_tx, _) = mpsc::channel(1);
         let (channel, commands) = mpsc::channel(1);
         let client = Clinet {
-            addr,
             main_handle: tokio::spawn(std::future::pending()),
             data_tx,
             sender: KcpSender { channel, lifecycle: Lifecycle::new(), mss: 1372 },
@@ -404,7 +387,6 @@ mod tests {
         let mut listener = KcpListener {
             clients: clients.clone(),
             main_handle: tokio::spawn(std::future::pending()),
-            config: StreamConfig::default(),
             recv_rx,
             close_tx,
             local_addr: addr,

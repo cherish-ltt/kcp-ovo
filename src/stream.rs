@@ -54,8 +54,12 @@ pub(super) fn is_transient_send_err(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(55)
 }
 
-async fn send_udp(socket: &UdpSocket, data: &[u8], wait: Duration) -> KcpResult<usize> {
-    match socket.try_send(data) {
+pub(super) async fn send_with_retry(
+    socket: &UdpSocket,
+    wait: Duration,
+    mut attempt: impl FnMut() -> KcpResult<io::Result<usize>>,
+) -> KcpResult<usize> {
+    match attempt()? {
         Ok(n) => Ok(n),
         Err(mut err) if is_transient_send_err(&err) => {
             let deadline = Instant::now() + wait;
@@ -71,7 +75,7 @@ async fn send_udp(socket: &UdpSocket, data: &[u8], wait: Duration) -> KcpResult<
                 } else {
                     tokio::task::yield_now().await;
                 }
-                match socket.try_send(data) {
+                match attempt()? {
                     Ok(n) => return Ok(n),
                     Err(next) if is_transient_send_err(&next) => err = next,
                     Err(next) => return Err(KcpError::from(next)),
@@ -80,6 +84,10 @@ async fn send_udp(socket: &UdpSocket, data: &[u8], wait: Duration) -> KcpResult<
         },
         Err(e) => Err(KcpError::from(e)),
     }
+}
+
+async fn send_udp(socket: &UdpSocket, data: &[u8], wait: Duration) -> KcpResult<usize> {
+    send_with_retry(socket, wait, || Ok(socket.try_send(data))).await
 }
 
 enum PacketSource {
@@ -328,7 +336,6 @@ impl Default for StreamConfig {
 }
 
 /// KCP客户端流，提供类似TCP的连接和数据传输接口
-#[allow(dead_code)]
 pub struct KcpStream {
     main_handle: JoinHandle<()>,
     data_sender: KcpSender,
@@ -421,10 +428,6 @@ impl KcpStream {
     }
 
     /// 发送数据
-    ///
-    /// ```ignore
-    /// stream.send(b"Hello")?;
-    /// ```
     pub async fn send(&mut self, data: &[u8]) -> KcpResult<()> {
         self.ensure_connected()?;
         self.data_sender.send(data).await
@@ -500,9 +503,7 @@ impl Drop for KcpStream {
     }
 }
 
-#[allow(dead_code)]
 pub struct Clinet {
-    addr: SocketAddr,
     main_handle: JoinHandle<()>,
     data_tx: Sender<Vec<u8>>,
     sender: KcpSender,
@@ -572,7 +573,6 @@ fn spawn_listener_session(
         warn!("listener packet queue: {}", e);
     }
     let client = Clinet {
-        addr,
         main_handle,
         data_tx,
         sender: KcpSender { channel: send_tx, lifecycle: session, mss: shared.mss },
@@ -585,20 +585,10 @@ fn spawn_listener_session(
     let _ = shared.lifecycle.with_open(|| shared.clients.insert(addr, client));
 }
 
-struct ClientCleanup(Arc<DashMap<SocketAddr, Clinet>>);
-
-impl Drop for ClientCleanup {
-    fn drop(&mut self) {
-        self.0.clear();
-    }
-}
-
 /// KCP服务端监听器，用于接受KCP客户端连接
-#[allow(dead_code)]
 pub struct KcpListener {
     clients: Arc<DashMap<SocketAddr, Clinet>>,
     main_handle: JoinHandle<()>,
-    config: StreamConfig,
     recv_rx: Receiver<ReceivedMessage>,
     close_tx: Sender<CloseRequest>,
     local_addr: SocketAddr,
@@ -647,7 +637,6 @@ impl KcpListener {
 
         let clients: Arc<DashMap<SocketAddr, Clinet>> = Arc::new(DashMap::new());
         let clients_clone = clients.clone();
-        let cleanup = ClientCleanup(clients.clone());
         let lifecycle = Lifecycle::new();
         let stopped = StopGuard(lifecycle.clone());
         let socket = Arc::new(socket);
@@ -666,8 +655,14 @@ impl KcpListener {
         };
 
         let main_handle: JoinHandle<()> = tokio::spawn(async move {
+            struct Cleanup(Arc<DashMap<SocketAddr, Clinet>>);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    self.0.clear();
+                }
+            }
             let _stopped = stopped;
-            let _cleanup = cleanup;
+            let _cleanup = Cleanup(clients_clone.clone());
             let mut buf = vec![0; BUFFER_SIZE];
             let mut next_id = 0u64;
             let mut cleanup_interval = interval(idle_timeout.min(Duration::from_secs(1)));
@@ -726,7 +721,7 @@ impl KcpListener {
             }
         });
 
-        Ok(Self { clients, main_handle, recv_rx, close_tx, config, local_addr, lifecycle })
+        Ok(Self { clients, main_handle, recv_rx, close_tx, local_addr, lifecycle })
     }
 
     /// 获取监听器实际绑定的本地地址
