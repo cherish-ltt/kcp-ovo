@@ -11,110 +11,57 @@ pub struct KcpDeque {
     pub(crate) dirty: bool,
 }
 
+macro_rules! forward_dirty {
+    ($($(#[$attr:meta])* $vis:vis fn $name:ident(&mut self $(, $arg:ident : $ty:ty)*) -> $ret:ty;)*) => {
+        $(
+            $(#[$attr])*
+            #[inline]
+            $vis fn $name(&mut self $(, $arg: $ty)*) -> $ret {
+                self.dirty = true;
+                self.inner.$name($($arg),*)
+            }
+        )*
+    };
+}
+
+macro_rules! forward_clean {
+    ($($vis:vis fn $name:ident(&self) -> $ret:ty;)*) => {
+        $(
+            #[inline]
+            $vis fn $name(&self) -> $ret {
+                self.inner.$name()
+            }
+        )*
+    };
+}
+
 impl KcpDeque {
     /// 创建新的空队列
-    ///
-    /// ```ignore
-    /// use kcp_ovo::queue::deque::KcpDeque;
-    /// let deque = KcpDeque::new();
-    /// assert!(deque.is_empty());
-    /// ```
     #[inline]
     pub fn new() -> Self {
         Self { inner: VecDeque::new(), dirty: false }
     }
 
-    /// 在队尾添加元素
-    ///
-    /// ```ignore
-    /// use kcp_ovo::queue::{deque::KcpDeque, segment::Segment};
-    /// let mut deque = KcpDeque::new();
-    /// deque.push_back(Segment::new(vec![1, 2, 3]));
-    /// ```
-    #[inline]
-    pub fn push_back(&mut self, seg: Segment) {
-        self.dirty = true;
-        self.inner.push_back(seg);
+    forward_dirty! {
+        /// 在队尾添加元素
+        pub fn push_back(&mut self, seg: Segment) -> ();
+        pub fn push_front(&mut self, seg: Segment) -> ();
+        /// 从队头移除元素
+        pub fn pop_front(&mut self) -> Option<Segment>;
+        pub fn pop_back(&mut self) -> Option<Segment>;
+        pub fn front_mut(&mut self) -> Option<&mut Segment>;
+        pub fn back_mut(&mut self) -> Option<&mut Segment>;
+        pub fn clear(&mut self) -> ();
+        pub fn iter_mut(&mut self) -> std::collections::vec_deque::IterMut<'_, Segment>;
+        pub fn get_mut(&mut self, index: usize) -> Option<&mut Segment>;
     }
 
-    #[inline]
-    pub fn push_front(&mut self, seg: Segment) {
-        self.dirty = true;
-        self.inner.push_front(seg);
-    }
-
-    /// 从队头移除元素
-    ///
-    /// ```ignore
-    /// use kcp_ovo::queue::{deque::KcpDeque, segment::Segment};
-    /// let mut deque = KcpDeque::new();
-    /// deque.pop_front();
-    /// ```
-    #[inline]
-    pub fn pop_front(&mut self) -> Option<Segment> {
-        self.dirty = true;
-        self.inner.pop_front()
-    }
-
-    #[inline]
-    pub fn pop_back(&mut self) -> Option<Segment> {
-        self.dirty = true;
-        self.inner.pop_back()
-    }
-
-    #[inline]
-    pub fn front(&self) -> Option<&Segment> {
-        self.inner.front()
-    }
-
-    #[inline]
-    pub fn front_mut(&mut self) -> Option<&mut Segment> {
-        self.dirty = true;
-        self.inner.front_mut()
-    }
-
-    #[inline]
-    pub fn back(&self) -> Option<&Segment> {
-        self.inner.back()
-    }
-
-    #[inline]
-    pub fn back_mut(&mut self) -> Option<&mut Segment> {
-        self.dirty = true;
-        self.inner.back_mut()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    #[inline]
-    pub fn clear(&mut self) {
-        self.dirty = true;
-        self.inner.clear();
-    }
-
-    #[inline]
-    pub fn iter(&self) -> std::collections::vec_deque::Iter<'_, Segment> {
-        self.inner.iter()
-    }
-
-    #[inline]
-    pub fn iter_mut(&mut self) -> std::collections::vec_deque::IterMut<'_, Segment> {
-        self.dirty = true;
-        self.inner.iter_mut()
-    }
-
-    #[inline]
-    pub fn get_mut(&mut self, index: usize) -> Option<&mut Segment> {
-        self.dirty = true;
-        self.inner.get_mut(index)
+    forward_clean! {
+        pub fn front(&self) -> Option<&Segment>;
+        pub fn back(&self) -> Option<&Segment>;
+        pub fn is_empty(&self) -> bool;
+        pub fn len(&self) -> usize;
+        pub fn iter(&self) -> std::collections::vec_deque::Iter<'_, Segment>;
     }
 
     #[inline]

@@ -60,7 +60,8 @@ impl KcpPacketHeader {
     }
 
     #[inline]
-    pub(crate) fn write_slice(&self, out: &mut [u8; IKCP_OVERHEAD]) {
+    pub(crate) fn encode_array(&self) -> [u8; IKCP_OVERHEAD] {
+        let mut out = [0u8; IKCP_OVERHEAD];
         out[0..4].copy_from_slice(&self.conv.to_be_bytes());
         out[4] = self.cmd.into();
         out[5] = self.frg;
@@ -69,12 +70,6 @@ impl KcpPacketHeader {
         out[16..20].copy_from_slice(&self.sn.to_be_bytes());
         out[20..24].copy_from_slice(&self.una.to_be_bytes());
         out[24..28].copy_from_slice(&self.len.to_be_bytes());
-    }
-
-    #[inline]
-    pub(crate) fn encode_array(&self) -> [u8; IKCP_OVERHEAD] {
-        let mut out = [0u8; IKCP_OVERHEAD];
-        self.write_slice(&mut out);
         out
     }
 
@@ -132,6 +127,17 @@ pub struct PacketBuilder {
     data: Vec<u8>,
 }
 
+macro_rules! builder_setters {
+    ($($name:ident : $field:ident = $ty:ty),* $(,)?) => {
+        $(
+            pub fn $name(mut self, value: $ty) -> Self {
+                self.header.$field = value;
+                self
+            }
+        )*
+    };
+}
+
 impl PacketBuilder {
     pub fn new(conv: u32) -> Self {
         Self { header: KcpPacketHeader::new(conv, KcpCmd::Ack, 0, 0, 0, 0, 0, 0), data: Vec::new() }
@@ -140,22 +146,7 @@ impl PacketBuilder {
         self.header.cmd = cmd.into();
         self
     }
-    pub fn window(mut self, wnd: u16) -> Self {
-        self.header.wnd = wnd;
-        self
-    }
-    pub fn timestamp(mut self, ts: u64) -> Self {
-        self.header.ts = ts;
-        self
-    }
-    pub fn sequence(mut self, sn: u32) -> Self {
-        self.header.sn = sn;
-        self
-    }
-    pub fn unacknowledged(mut self, una: u32) -> Self {
-        self.header.una = una;
-        self
-    }
+    builder_setters!(window: wnd = u16, timestamp: ts = u64, sequence: sn = u32, unacknowledged: una = u32);
     pub fn data(mut self, data: Vec<u8>) -> Self {
         self.header.len = data.len() as u32;
         self.data = data;

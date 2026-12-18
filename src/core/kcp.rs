@@ -402,6 +402,12 @@ impl Kcp {
         self.nsnd_que + self.nsnd_buf
     }
 
+    #[inline]
+    fn send_limit(&self) -> usize {
+        let wnd = if self.peer_seen { self.snd_wnd.min(self.rmt_wnd) as usize } else { 1 };
+        if self.nocwnd { wnd } else { wnd.min(self.cwnd as usize) }
+    }
+
     #[cfg(feature = "stream")]
     #[inline]
     pub(crate) fn is_drained(&self) -> bool {
@@ -413,20 +419,11 @@ impl Kcp {
     #[cfg(feature = "stream")]
     #[inline]
     pub(crate) fn has_immediate_output(&self) -> bool {
-        if self.ack_head < self.acklist.len()
+        self.ack_head < self.acklist.len()
             || (self.probe & IKCP_ASK_SEND) != 0
             || self.has_unsent
-        {
-            return true;
-        }
-        if !self.snd_queue.is_empty() {
-            let wnd = if self.peer_seen { self.snd_wnd.min(self.rmt_wnd) as usize } else { 1 };
-            let limit = if self.nocwnd { wnd } else { wnd.min(self.cwnd as usize) };
-            if limit > self.nsnd_buf {
-                return true;
-            }
-        }
-        self.fastresend > 0 && self.max_fastack >= self.fastresend as u32
+            || (!self.snd_queue.is_empty() && self.send_limit() > self.nsnd_buf)
+            || (self.fastresend > 0 && self.max_fastack >= self.fastresend as u32)
     }
 
     #[cfg(feature = "stream")]
@@ -486,21 +483,16 @@ impl Kcp {
         self.snd_queue.inner.reserve(count);
         let wnd = self.rcv_wnd.saturating_sub(self.nrcv_que as u16);
         let mut frg = if self.stream_mode { 0 } else { count as u8 };
+        let mut header =
+            KcpPacketHeader::new(self.conv, KcpCmd::Push, 0, wnd, self.current, 0, self.snd_una, 0);
 
         for chunk in data.chunks(mss) {
             if !self.stream_mode {
                 frg -= 1;
             }
-            let header = KcpPacketHeader::new(
-                self.conv,
-                KcpCmd::Push,
-                frg,
-                wnd,
-                self.current,
-                self.snd_nxt,
-                self.snd_una,
-                chunk.len() as u32,
-            );
+            header.frg = frg;
+            header.sn = self.snd_nxt;
+            header.len = chunk.len() as u32;
             self.snd_queue
                 .inner
                 .push_back(Segment::new(KcpPacket::new_with_data(header, chunk.to_vec())));
@@ -856,9 +848,7 @@ impl Kcp {
     }
 
     async fn flush_with<S: FrameOutput>(&mut self, sink: &mut S) -> KcpResult<()> {
-        let window = if self.peer_seen { self.snd_wnd.min(self.rmt_wnd) as usize } else { 1 };
-        let limit = if self.nocwnd { window } else { window.min(self.cwnd as usize) };
-        let mut can_send = limit.saturating_sub(self.nsnd_buf);
+        let mut can_send = self.send_limit().saturating_sub(self.nsnd_buf);
         if can_send > 0 && !self.snd_queue.is_empty() && !self.has_unsent {
             self.first_unsent = self.nsnd_buf;
             self.has_unsent = true;
@@ -1058,26 +1048,22 @@ impl Kcp {
     pub fn check(&self, current: u64) -> u64 {
         let mut ts_flush = self.ts_flush;
         if !self.snd_queue.is_empty() || !self.snd_buf.is_empty() {
+            let mut consider = |ts: u64| {
+                let diff = timediff_u64(ts, current);
+                if diff < 0 {
+                    return true;
+                }
+                if diff < timediff_u64(ts_flush, current) {
+                    ts_flush = ts;
+                }
+                false
+            };
             if !self.snd_buf.dirty && self.resend_exact && !self.has_unsent {
-                if let Some(min_ts) = self.min_resendts_lb {
-                    let diff = timediff_u64(min_ts, current);
-                    if diff < 0 {
-                        return current;
-                    }
-                    if diff < timediff_u64(ts_flush, current) {
-                        ts_flush = min_ts;
-                    }
+                if self.min_resendts_lb.is_some_and(&mut consider) {
+                    return current;
                 }
-            } else {
-                for seg in self.snd_buf.iter() {
-                    let diff = timediff_u64(seg.resendts, current);
-                    if diff < 0 {
-                        return current;
-                    }
-                    if diff < timediff_u64(ts_flush, current) {
-                        ts_flush = seg.resendts;
-                    }
-                }
+            } else if self.snd_buf.iter().any(|seg| consider(seg.resendts)) {
+                return current;
             }
         }
         if (self.probe & IKCP_ASK_SEND) != 0 {

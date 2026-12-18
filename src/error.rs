@@ -95,14 +95,6 @@ impl Display for IncompleteDataType {
 }
 
 /// KCP Result类型别名
-///
-/// ```ignore
-/// use kcp_ovo::KcpResult;
-///
-/// fn do_something() -> KcpResult<()> {
-///     Ok(())
-/// }
-/// ```
 pub type KcpResult<T> = Result<T, KcpError>;
 
 #[cfg(test)]
