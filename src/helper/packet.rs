@@ -60,8 +60,7 @@ impl KcpPacketHeader {
     }
 
     #[inline]
-    pub(crate) fn encode_array(&self) -> [u8; IKCP_OVERHEAD] {
-        let mut out = [0u8; IKCP_OVERHEAD];
+    pub(crate) fn write_slice(&self, out: &mut [u8; IKCP_OVERHEAD]) {
         out[0..4].copy_from_slice(&self.conv.to_be_bytes());
         out[4] = self.cmd.into();
         out[5] = self.frg;
@@ -70,6 +69,12 @@ impl KcpPacketHeader {
         out[16..20].copy_from_slice(&self.sn.to_be_bytes());
         out[20..24].copy_from_slice(&self.una.to_be_bytes());
         out[24..28].copy_from_slice(&self.len.to_be_bytes());
+    }
+
+    #[inline]
+    pub(crate) fn encode_array(&self) -> [u8; IKCP_OVERHEAD] {
+        let mut out = [0u8; IKCP_OVERHEAD];
+        self.write_slice(&mut out);
         out
     }
 

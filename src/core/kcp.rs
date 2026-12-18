@@ -172,6 +172,73 @@ impl Drop for PollSend<'_> {
     }
 }
 
+#[cfg(feature = "stream")]
+#[allow(dead_code)]
+pub(crate) trait DirectSender: Send {
+    fn send(&mut self, data: &[u8]) -> impl Future<Output = KcpResult<usize>> + Send;
+}
+
+trait FrameOutput: Send {
+    fn send_frame(
+        &mut self,
+        output: &mut Option<SyncSlot<Pin<Box<dyn OutputInvoker>>>>,
+        header: [u8; IKCP_OVERHEAD],
+        payload: &[u8],
+    ) -> impl Future<Output = KcpResult<()>> + Send;
+}
+
+struct CallbackSink;
+
+impl FrameOutput for CallbackSink {
+    #[inline]
+    async fn send_frame(
+        &mut self,
+        output: &mut Option<SyncSlot<Pin<Box<dyn OutputInvoker>>>>,
+        header: [u8; IKCP_OVERHEAD],
+        payload: &[u8],
+    ) -> KcpResult<()> {
+        let output = output.as_mut().ok_or(KcpError::OutputNotSet)?;
+        let mut data = Vec::with_capacity(IKCP_OVERHEAD + payload.len());
+        data.extend_from_slice(&header);
+        if !payload.is_empty() {
+            data.extend_from_slice(payload);
+        }
+        let mut invoker = output.0.as_mut();
+        invoker.as_mut().start(data);
+        PollSend { invoker, done: false }.await?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "stream")]
+#[allow(dead_code)]
+struct DirectSink<'a, S> {
+    scratch: &'a mut Vec<u8>,
+    sender: S,
+}
+
+#[cfg(feature = "stream")]
+impl<S: DirectSender> FrameOutput for DirectSink<'_, S> {
+    #[inline]
+    async fn send_frame(
+        &mut self,
+        _output: &mut Option<SyncSlot<Pin<Box<dyn OutputInvoker>>>>,
+        header: [u8; IKCP_OVERHEAD],
+        payload: &[u8],
+    ) -> KcpResult<()> {
+        if payload.is_empty() {
+            self.sender.send(&header).await?;
+        } else {
+            self.scratch.clear();
+            self.scratch.reserve(IKCP_OVERHEAD + payload.len());
+            self.scratch.extend_from_slice(&header);
+            self.scratch.extend_from_slice(payload);
+            self.sender.send(self.scratch).await?;
+        }
+        Ok(())
+    }
+}
+
 type LogCallback = Box<dyn Fn(&str, &Kcp) + Send + Sync>;
 
 /// KCP 控制块 — 协议核心状态机
@@ -290,7 +357,7 @@ impl Kcp {
             rcv_queue: KcpDeque::new(),
             snd_buf: KcpDeque::new(),
             rcv_buf: KcpDeque::new(),
-            acklist: Vec::with_capacity(16),
+            acklist: Vec::new(),
             ack_head: 0,
             acknowledged: AckSet::new(),
             min_resendts_lb: None,
@@ -366,12 +433,44 @@ impl Kcp {
 
     #[cfg(feature = "stream")]
     pub(crate) async fn flush_now(&mut self, current: u64) -> KcpResult<()> {
+        self.flush_with_ts(current, &mut CallbackSink).await
+    }
+
+    #[cfg(feature = "stream")]
+    #[allow(dead_code)]
+    pub(crate) async fn flush_direct<S: DirectSender>(
+        &mut self,
+        current: u64,
+        scratch: &mut Vec<u8>,
+        sender: S,
+    ) -> KcpResult<()> {
+        let mut sink = DirectSink { scratch, sender };
+        self.flush_with_ts(current, &mut sink).await
+    }
+
+    #[cfg(feature = "stream")]
+    async fn flush_with_ts<S: FrameOutput>(&mut self, current: u64, sink: &mut S) -> KcpResult<()> {
         self.current = current;
         if !self.updated {
             self.updated = true;
             self.ts_flush = current.wrapping_add(self.interval);
         }
-        self.flush().await
+        self.flush_with(sink).await
+    }
+
+    #[cfg(feature = "stream")]
+    #[allow(dead_code)]
+    pub(crate) async fn update_direct<S: DirectSender>(
+        &mut self,
+        current: u64,
+        scratch: &mut Vec<u8>,
+        sender: S,
+    ) -> KcpResult<()> {
+        if !self.should_flush_on_update(current) {
+            return Ok(());
+        }
+        let mut sink = DirectSink { scratch, sender };
+        self.flush_with(&mut sink).await
     }
 
     #[inline]
@@ -393,7 +492,7 @@ impl Kcp {
             return Ok(0);
         }
         let count = len.div_ceil(mss);
-        self.snd_queue.reserve(count);
+        self.snd_queue.inner.reserve(count);
         let wnd = self.rcv_wnd.saturating_sub(self.nrcv_que as u16);
         let mut frg = if self.stream_mode { 0 } else { count as u8 };
 
@@ -412,7 +511,8 @@ impl Kcp {
                 chunk.len() as u32,
             );
             self.snd_queue
-                .push_back_clean(Segment::new(KcpPacket::new_with_data(header, chunk.to_vec())));
+                .inner
+                .push_back(Segment::new(KcpPacket::new_with_data(header, chunk.to_vec())));
             self.snd_nxt = self.snd_nxt.wrapping_add(1);
         }
         self.nsnd_que = self.nsnd_que.saturating_add(count);
@@ -466,7 +566,7 @@ impl Kcp {
                     if seg.kcp_packet.header.frg != expected {
                         break;
                     }
-                    self.rcv_queue.pop_front_clean();
+                    self.rcv_queue.inner.pop_front();
                     self.nrcv_que -= 1;
                     if expected == u8::MAX {
                         break;
@@ -481,7 +581,7 @@ impl Kcp {
         if self.rcv_queue.len() == 1
             || (!self.stream_mode && self.rcv_queue.front().unwrap().kcp_packet.header.frg == 0)
         {
-            let seg = self.rcv_queue.pop_front_clean().unwrap();
+            let seg = self.rcv_queue.inner.pop_front().unwrap();
             self.nrcv_que -= 1;
             self.move_rcv_buf_and_probe();
             if !self.stream_mode && seg.kcp_packet.data.len() != peeksize {
@@ -490,7 +590,7 @@ impl Kcp {
             return Ok(seg.kcp_packet.data);
         }
         let mut buf = Vec::with_capacity(peeksize);
-        while let Some(seg) = self.rcv_queue.pop_front_clean() {
+        while let Some(seg) = self.rcv_queue.inner.pop_front() {
             buf.extend_from_slice(&seg.kcp_packet.data);
             self.nrcv_que -= 1;
             if !self.stream_mode && seg.kcp_packet.header.frg == 0 {
@@ -508,11 +608,13 @@ impl Kcp {
     pub fn input(&mut self, data: &[u8]) -> KcpResult<()> {
         let header = KcpPacketHeader::read_slice(data)?;
         let buf = &data[IKCP_OVERHEAD..];
-        if buf.len() < header.len as usize {
-            return Err(KcpError::IncompleteData(IncompleteDataType::Payload));
-        }
-        if buf.len() > header.len as usize {
-            return Err(KcpError::IncompleteData(IncompleteDataType::PayloadErr));
+        let declared = header.len as usize;
+        if buf.len() != declared {
+            return Err(KcpError::IncompleteData(if buf.len() < declared {
+                IncompleteDataType::Payload
+            } else {
+                IncompleteDataType::PayloadErr
+            }));
         }
         if self.conv == 0 {
             self.conv = header.conv;
@@ -533,7 +635,7 @@ impl Kcp {
                         if !will_pop {
                             self.acknowledged.insert(header.sn);
                             if let Some(i) = idx
-                                && let Some(seg) = self.snd_buf.get_mut_clean(i)
+                                && let Some(seg) = self.snd_buf.inner.get_mut(i)
                             {
                                 seg.fastack = 0;
                             }
@@ -561,7 +663,7 @@ impl Kcp {
                     && self.rcv_buf.front().is_none_or(|s| s.kcp_packet.header.sn != header.sn)
                 {
                     let seg = Segment::new(KcpPacket::new_with_data(header, buf.to_vec()));
-                    self.rcv_queue.push_back_clean(seg);
+                    self.rcv_queue.inner.push_back(seg);
                     self.nrcv_que += 1;
                     self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
                     if !self.rcv_buf.is_empty() {
@@ -607,7 +709,7 @@ impl Kcp {
     fn find_snd_buf(&self, sn: u32) -> Option<usize> {
         let front = self.snd_buf.front()?;
         let idx = sn.wrapping_sub(front.kcp_packet.header.sn) as usize;
-        if self.snd_buf.get(idx).is_some_and(|s| s.kcp_packet.header.sn == sn) {
+        if self.snd_buf.inner.get(idx).is_some_and(|s| s.kcp_packet.header.sn == sn) {
             return Some(idx);
         }
         self.snd_buf.iter().position(|s| s.kcp_packet.header.sn == sn)
@@ -622,7 +724,7 @@ impl Kcp {
             let sn = seg.kcp_packet.header.sn;
             let resendts = seg.resendts;
             self.acknowledged.remove(sn);
-            self.snd_buf.pop_front_clean();
+            self.snd_buf.inner.pop_front();
             self.nsnd_buf -= 1;
             popped += 1;
             if self.min_resendts_lb == Some(resendts) {
@@ -652,7 +754,7 @@ impl Kcp {
     fn parse_ack_at(&mut self, idx: Option<usize>) -> bool {
         let Some(idx) = idx else { return false };
         let current = self.current;
-        let seg = self.snd_buf.get(idx).unwrap();
+        let seg = self.snd_buf.inner.get(idx).unwrap();
         let sent = seg.xmit > 0;
         // Karn 算法：仅首传段参与 RTT 采样。
         if seg.xmit == 1 {
@@ -685,8 +787,7 @@ impl Kcp {
 
     fn parse_fastack_until(&mut self, sn: u32, limit: Option<usize>) {
         let end = limit.unwrap_or(self.snd_buf.len());
-        for idx in 0..end {
-            let seg = self.snd_buf.get_mut_clean(idx).unwrap();
+        for seg in self.snd_buf.inner.iter_mut().take(end) {
             let diff = timediff_u32(sn, seg.kcp_packet.header.sn);
             if diff < 0 {
                 break;
@@ -711,7 +812,7 @@ impl Kcp {
                 return;
             }
             if diff > 0 {
-                self.rcv_buf.push_back_clean(make(sn));
+                self.rcv_buf.inner.push_back(make(sn));
                 self.nrcv_buf += 1;
                 return;
             }
@@ -727,7 +828,7 @@ impl Kcp {
                 break;
             }
         }
-        self.rcv_buf.insert_clean(insert_pos, make(sn));
+        self.rcv_buf.inner.insert(insert_pos, make(sn));
         self.nrcv_buf += 1;
     }
 
@@ -736,7 +837,12 @@ impl Kcp {
         self.insert_rcv_buf(newseg.kcp_packet.header.sn, |_| newseg);
     }
 
-    async fn send_control(&mut self, cmd: KcpCmd, sn: u32) -> KcpResult<()> {
+    async fn send_control_with<S: FrameOutput>(
+        &mut self,
+        sink: &mut S,
+        cmd: KcpCmd,
+        sn: u32,
+    ) -> KcpResult<()> {
         let header = KcpPacketHeader::new(
             self.conv,
             cmd,
@@ -746,11 +852,19 @@ impl Kcp {
             sn,
             self.rcv_nxt,
             0,
-        );
-        self.send_packet(header.encode_array().to_vec()).await
+        )
+        .encode_array();
+        sink.send_frame(&mut self.output, header, &[]).await?;
+        self.xmit = self.xmit.wrapping_add(1);
+        Ok(())
     }
 
+    #[cfg(test)]
     async fn flush(&mut self) -> KcpResult<()> {
+        self.flush_with(&mut CallbackSink).await
+    }
+
+    async fn flush_with<S: FrameOutput>(&mut self, sink: &mut S) -> KcpResult<()> {
         let window = if self.peer_seen { self.snd_wnd.min(self.rmt_wnd) as usize } else { 1 };
         let limit = if self.nocwnd { window } else { window.min(self.cwnd as usize) };
         let mut can_send = limit.saturating_sub(self.nsnd_buf);
@@ -760,7 +874,7 @@ impl Kcp {
         }
         let wnd = self.rcv_wnd.saturating_sub(self.nrcv_que as u16);
         while can_send > 0 && !self.snd_queue.is_empty() {
-            let mut seg = self.snd_queue.pop_front_clean().unwrap();
+            let mut seg = self.snd_queue.inner.pop_front().unwrap();
             self.nsnd_que -= 1;
             seg.kcp_packet.header.conv = self.conv;
             seg.kcp_packet.header.cmd = KcpCmd::Push;
@@ -771,7 +885,7 @@ impl Kcp {
             seg.rto = self.rx_rto;
             seg.fastack = 0;
             seg.xmit = 0;
-            self.snd_buf.push_back_clean(seg);
+            self.snd_buf.inner.push_back(seg);
             self.nsnd_buf += 1;
             can_send -= 1;
         }
@@ -793,12 +907,12 @@ impl Kcp {
         }
 
         if (self.probe & IKCP_ASK_SEND) != 0 {
-            self.send_control(KcpCmd::Wask, 0).await?;
+            self.send_control_with(sink, KcpCmd::Wask, 0).await?;
             self.probe &= !IKCP_ASK_SEND;
         }
         while self.ack_head < self.acklist.len() {
             let sn = self.acklist[self.ack_head];
-            self.send_control(KcpCmd::Ack, sn).await?;
+            self.send_control_with(sink, KcpCmd::Ack, sn).await?;
             self.ack_head += 1;
         }
         if self.ack_head > 0 {
@@ -806,7 +920,7 @@ impl Kcp {
             self.ack_head = 0;
         }
         if (self.probe & IKCP_ASK_TELL) != 0 {
-            self.send_control(KcpCmd::Wins, 0).await?;
+            self.send_control_with(sink, KcpCmd::Wins, 0).await?;
             self.probe &= !IKCP_ASK_TELL;
         }
 
@@ -840,8 +954,8 @@ impl Kcp {
 
         let mut lost = false;
         for idx in start_idx..len {
-            let (mut header, xmit, resendts, rto, is_lost) = {
-                let seg = self.snd_buf.get(idx).unwrap();
+            let (header, xmit, resendts, rto, is_lost) = {
+                let seg = self.snd_buf.inner.get(idx).unwrap();
                 let (xmit, resendts, rto, is_lost) = if seg.xmit == 0 {
                     (1, current.wrapping_add(seg.rto).wrapping_add(rtomin), seg.rto, false)
                 } else if timediff_u32(current as u32, seg.resendts as u32) >= 0 {
@@ -860,18 +974,19 @@ impl Kcp {
                     self.max_fastack = self.max_fastack.max(seg.fastack);
                     continue;
                 };
-                (seg.kcp_packet.header, xmit, resendts, rto, is_lost)
+                let mut header = seg.kcp_packet.header;
+                header.conv = self.conv;
+                header.cmd = KcpCmd::Push;
+                header.len = seg.kcp_packet.data.len() as u32;
+                (header.encode_array(), xmit, resendts, rto, is_lost)
             };
-            header.conv = self.conv;
-            header.cmd = KcpCmd::Push;
-            let payload_len = self.snd_buf.get(idx).unwrap().kcp_packet.data.len();
-            header.len = payload_len as u32;
-            let mut data = Vec::with_capacity(IKCP_OVERHEAD + payload_len);
-            data.extend_from_slice(&header.encode_array());
-            data.extend_from_slice(&self.snd_buf.get(idx).unwrap().kcp_packet.data);
-            self.send_packet(data).await?;
+            {
+                let payload = &self.snd_buf.inner.get(idx).unwrap().kcp_packet.data;
+                sink.send_frame(&mut self.output, header, payload).await?;
+            }
+            self.xmit = self.xmit.wrapping_add(1);
 
-            let seg = self.snd_buf.get_mut_clean(idx).unwrap();
+            let seg = self.snd_buf.inner.get_mut(idx).unwrap();
             seg.xmit = xmit;
             seg.resendts = resendts;
             seg.rto = rto;
@@ -898,17 +1013,8 @@ impl Kcp {
         Ok(())
     }
 
-    async fn send_packet(&mut self, data: Vec<u8>) -> KcpResult<()> {
-        let output = self.output.as_mut().ok_or(KcpError::OutputNotSet)?;
-        let mut invoker = output.0.as_mut();
-        invoker.as_mut().start(data);
-        PollSend { invoker, done: false }.await?;
-        self.xmit = self.xmit.wrapping_add(1);
-        Ok(())
-    }
-
-    /// 更新 KCP 状态：调整时钟并按需触发 flush
-    pub async fn update(&mut self, current: u64) -> KcpResult<()> {
+    #[inline]
+    fn should_flush_on_update(&mut self, current: u64) -> bool {
         self.current = current;
         if !self.updated {
             self.updated = true;
@@ -924,7 +1030,7 @@ impl Kcp {
                 self.snd_buf.iter().any(|s| s.xmit == 0 || timediff_u64(current, s.resendts) >= 0)
             };
         if !flush_due && !probe_due && !buf_due {
-            return Ok(());
+            return false;
         }
         if flush_due {
             self.ts_flush = current.wrapping_add(self.interval);
@@ -943,10 +1049,18 @@ impl Kcp {
                 && self.probe == 0
                 && probe_idle
             {
-                return Ok(());
+                return false;
             }
         }
-        self.flush().await
+        true
+    }
+
+    /// 更新 KCP 状态：调整时钟并按需触发 flush
+    pub async fn update(&mut self, current: u64) -> KcpResult<()> {
+        if !self.should_flush_on_update(current) {
+            return Ok(());
+        }
+        self.flush_with(&mut CallbackSink).await
     }
 
     /// 计算下次需要调用 `update` 的时间戳
@@ -995,9 +1109,9 @@ impl Kcp {
             if seg.kcp_packet.header.sn != self.rcv_nxt || self.nrcv_que >= self.rcv_wnd as usize {
                 break;
             }
-            let seg = self.rcv_buf.pop_front_clean().unwrap();
+            let seg = self.rcv_buf.inner.pop_front().unwrap();
             self.nrcv_buf -= 1;
-            self.rcv_queue.push_back_clean(seg);
+            self.rcv_queue.inner.push_back(seg);
             self.nrcv_que += 1;
             self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
         }

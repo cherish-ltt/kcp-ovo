@@ -7,7 +7,7 @@ use super::segment::Segment;
 /// KCP双向队列（对应 IQUEUEHEAD）
 #[derive(Debug, Clone)]
 pub struct KcpDeque {
-    inner: VecDeque<Segment>,
+    pub(crate) inner: VecDeque<Segment>,
     pub(crate) dirty: bool,
 }
 
@@ -115,36 +115,6 @@ impl KcpDeque {
     pub fn get_mut(&mut self, index: usize) -> Option<&mut Segment> {
         self.dirty = true;
         self.inner.get_mut(index)
-    }
-
-    #[inline]
-    pub(crate) fn get(&self, index: usize) -> Option<&Segment> {
-        self.inner.get(index)
-    }
-
-    #[inline]
-    pub(crate) fn get_mut_clean(&mut self, index: usize) -> Option<&mut Segment> {
-        self.inner.get_mut(index)
-    }
-
-    #[inline]
-    pub(crate) fn push_back_clean(&mut self, seg: Segment) {
-        self.inner.push_back(seg);
-    }
-
-    #[inline]
-    pub(crate) fn pop_front_clean(&mut self) -> Option<Segment> {
-        self.inner.pop_front()
-    }
-
-    #[inline]
-    pub(crate) fn insert_clean(&mut self, index: usize, seg: Segment) {
-        self.inner.insert(index, seg);
-    }
-
-    #[inline]
-    pub(crate) fn reserve(&mut self, additional: usize) {
-        self.inner.reserve(additional);
     }
 
     #[inline]
