@@ -173,7 +173,6 @@ impl Drop for PollSend<'_> {
 }
 
 #[cfg(feature = "stream")]
-#[allow(dead_code)]
 pub(crate) trait DirectSender: Send {
     fn send(&mut self, data: &[u8]) -> impl Future<Output = KcpResult<usize>> + Send;
 }
@@ -211,10 +210,9 @@ impl FrameOutput for CallbackSink {
 }
 
 #[cfg(feature = "stream")]
-#[allow(dead_code)]
 struct DirectSink<'a, S> {
     scratch: &'a mut Vec<u8>,
-    sender: S,
+    sender: &'a mut S,
 }
 
 #[cfg(feature = "stream")]
@@ -432,17 +430,11 @@ impl Kcp {
     }
 
     #[cfg(feature = "stream")]
-    pub(crate) async fn flush_now(&mut self, current: u64) -> KcpResult<()> {
-        self.flush_with_ts(current, &mut CallbackSink).await
-    }
-
-    #[cfg(feature = "stream")]
-    #[allow(dead_code)]
     pub(crate) async fn flush_direct<S: DirectSender>(
         &mut self,
         current: u64,
         scratch: &mut Vec<u8>,
-        sender: S,
+        sender: &mut S,
     ) -> KcpResult<()> {
         let mut sink = DirectSink { scratch, sender };
         self.flush_with_ts(current, &mut sink).await
@@ -459,12 +451,11 @@ impl Kcp {
     }
 
     #[cfg(feature = "stream")]
-    #[allow(dead_code)]
     pub(crate) async fn update_direct<S: DirectSender>(
         &mut self,
         current: u64,
         scratch: &mut Vec<u8>,
-        sender: S,
+        sender: &mut S,
     ) -> KcpResult<()> {
         if !self.should_flush_on_update(current) {
             return Ok(());

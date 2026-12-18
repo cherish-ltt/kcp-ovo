@@ -6,12 +6,12 @@ use std::time::Duration;
 use dashmap::DashMap;
 use log::error;
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc::Sender;
+use tokio::sync::mpsc::{Sender, error::TrySendError};
 use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout};
 
-use super::Clinet;
 use super::state::{Lifecycle, SendCommand, drain};
+use super::{Clinet, is_transient_send_err};
 use crate::core::kcp::Kcp;
 use crate::{KcpError, KcpResult};
 
@@ -62,13 +62,21 @@ impl KcpSender {
     }
 
     pub(super) async fn enqueue(&self, command: SendCommand) -> KcpResult<()> {
-        tokio::select! {
-            biased;
-            () = self.lifecycle.closed() => Err(KcpError::IoError("send worker stopped".to_string())),
-            permit = self.channel.reserve() => {
-                let permit = permit.map_err(|_| KcpError::IoError("send worker stopped".to_string()))?;
-                self.lifecycle.with_open(|| permit.send(command))
-            }
+        match self.channel.try_reserve() {
+            Ok(permit) => self.lifecycle.with_open(|| permit.send(command)),
+            Err(TrySendError::Closed(_)) => {
+                Err(KcpError::IoError("send worker stopped".to_string()))
+            },
+            Err(TrySendError::Full(_)) => {
+                tokio::select! {
+                    biased;
+                    () = self.lifecycle.closed() => Err(KcpError::IoError("send worker stopped".to_string())),
+                    permit = self.channel.reserve() => {
+                        let permit = permit.map_err(|_| KcpError::IoError("send worker stopped".to_string()))?;
+                        self.lifecycle.with_open(|| permit.send(command))
+                    }
+                }
+            },
         }
     }
 }
@@ -135,12 +143,18 @@ impl SessionOutput {
         loop {
             match self.session.with_open(|| self.socket.try_send_to(data, self.addr))? {
                 Ok(n) => return Ok(n),
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                Err(e) if is_transient_send_err(&e) => {
                     let remain = deadline.saturating_duration_since(Instant::now());
-                    if !matches!(timeout(remain, self.socket.writable()).await, Ok(Ok(()))) {
+                    if remain.is_zero()
+                        || (e.kind() == ErrorKind::WouldBlock
+                            && !matches!(timeout(remain, self.socket.writable()).await, Ok(Ok(()))))
+                    {
                         error!("socket.send_to err: timed out or writable failed");
                         self.clients.remove_if(&self.addr, |_, client| client.id == self.id);
                         return Err(KcpError::IoError("UDP output stopped".to_string()));
+                    }
+                    if e.kind() != ErrorKind::WouldBlock {
+                        tokio::task::yield_now().await;
                     }
                 },
                 Err(e) => {
