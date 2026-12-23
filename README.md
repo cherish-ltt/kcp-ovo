@@ -23,7 +23,7 @@
 > 🚀 KCP协议的纯Rust实现 — 快速可靠的ARQ协议，比TCP降低30%-40%延迟
 
 > [!NOTE]
-> **与原版 C KCP 线格式完全兼容**：本项目采用与原版 `skywind3000/kcp` 一致的 **24 字节小端序报文头**（`conv(4) + cmd(1) + frg(1) + wnd(2) + ts(4) + sn(4) + una(4) + len(4)`，其中 `ts` 为 32 位单调相对毫秒时间戳），可与 C 版及其他标准 KCP 实现互通消息（注：本库单次 `input` 处理单个 KCP 段，若对端将多段合包于同一 UDP 数据报，按 24 字节头 + `len` 拆段后逐段传入即可）。
+> **与原版 C KCP 线格式完全兼容**：本项目采用与原版 `skywind3000/kcp` 一致的 **24 字节小端序报文头**（`conv(4) + cmd(1) + frg(1) + wnd(2) + ts(4) + sn(4) + una(4) + len(4)`，其中 `ts` 为 32 位单调相对毫秒时间戳），原生支持单 UDP 数据报内多段自动合包发送与接收，可直接与 C 版及其他标准 KCP 实现开箱互通。
 
 ## 📖 简介
 
@@ -69,9 +69,9 @@ Stream 的发送接口成功表示数据已进入本地队列，并非对端已�
 <details>
 <summary>近期版本更新（最新 3 个版本）</summary>
 
+- [v0.14.0](.version/RELEASE-v0.14.0.md)
 - [v0.13.0](.version/RELEASE-v0.13.0.md)
 - [v0.12.0](.version/RELEASE-v0.12.0.md)
-- [v0.11.0](.version/RELEASE-v0.11.0.md)
 
 更多历史版本见 [.version/](.version/)。
 
@@ -96,7 +96,7 @@ Stream 的发送接口成功表示数据已进入本地队列，并非对端已�
 
 ```toml
 [dependencies]
-kcp-ovo = "0.13.0"
+kcp-ovo = "0.14.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
