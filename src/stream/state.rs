@@ -272,7 +272,8 @@ mod tests {
     async fn deadline_includes_full_command_queue_and_cancellation_leaves_no_request() {
         let (tx, mut rx) = mpsc::channel(1);
         tx.send(SendCommand::Data(vec![1])).await.unwrap();
-        let sender = KcpSender { channel: tx.clone(), lifecycle: Lifecycle::new(), mss: 1372 };
+        let sender =
+            KcpSender { channel: tx.clone(), lifecycle: Lifecycle::new(), mss: 1372, wake: None };
         assert_eq!(
             drain(Ok(sender.clone()), Duration::from_secs(1)).await,
             Err(KcpError::TimedOut)
@@ -292,7 +293,7 @@ mod tests {
     #[tokio::test]
     async fn stopping_worker_wakes_pending_drain() {
         let (tx, mut rx) = mpsc::channel(1);
-        let sender = KcpSender { channel: tx, lifecycle: Lifecycle::new(), mss: 1372 };
+        let sender = KcpSender { channel: tx, lifecycle: Lifecycle::new(), mss: 1372, wake: None };
         let waiting = tokio::spawn(drain(Ok(sender), Duration::from_secs(60)));
         let request = rx.recv().await.unwrap();
         drop(request);
