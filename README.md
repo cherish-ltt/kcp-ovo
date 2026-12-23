@@ -22,8 +22,8 @@
 
 > 🚀 KCP协议的纯Rust实现 — 快速可靠的ARQ协议，比TCP降低30%-40%延迟
 
-> [!WARNING]
-> **线格式不兼容提醒**：本项目的 KCP 报文头为 **28 字节**（时间戳 `ts` 为 **64 位 `u64`**，多字节字段采用**大端序**），与原版 C 实现 `skywind3000/kcp` 的 **24 字节报文头**（时间戳 `ts` 为 **32 位**，小端序）**不兼容**，无法直接与原版 C KCP 或其他 24 字节包头实现互通，客户端与服务端须同时使用本库。
+> [!NOTE]
+> **与原版 C KCP 线格式完全兼容**：本项目采用与原版 `skywind3000/kcp` 一致的 **24 字节小端序报文头**（`conv(4) + cmd(1) + frg(1) + wnd(2) + ts(4) + sn(4) + una(4) + len(4)`，其中 `ts` 为 32 位单调相对毫秒时间戳），可与 C 版及其他标准 KCP 实现互通消息（注：本库单次 `input` 处理单个 KCP 段，若对端将多段合包于同一 UDP 数据报，按 24 字节头 + `len` 拆段后逐段传入即可）。
 
 ## 📖 简介
 
@@ -69,9 +69,9 @@ Stream 的发送接口成功表示数据已进入本地队列，并非对端已�
 <details>
 <summary>近期版本更新（最新 3 个版本）</summary>
 
+- [v0.13.0](.version/RELEASE-v0.13.0.md)
 - [v0.12.0](.version/RELEASE-v0.12.0.md)
 - [v0.11.0](.version/RELEASE-v0.11.0.md)
-- [v0.10.0](.version/RELEASE-v0.10.0.md)
 
 更多历史版本见 [.version/](.version/)。
 
@@ -96,7 +96,7 @@ Stream 的发送接口成功表示数据已进入本地队列，并非对端已�
 
 ```toml
 [dependencies]
-kcp-ovo = "0.12.0"
+kcp-ovo = "0.13.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -230,7 +230,7 @@ let config = KcpConfig {
 > `nocwnd=true`（`fast_mode()` 默认）时拥塞窗口被绕过，发送量只受
 > `snd_wnd.min(rmt_wnd)` 限制，32 段即约 44KB 在途数据，会成为吞吐的硬上限。
 > 需要跑满带宽请用 `KcpConfig::fast_mode_with_wnd(snd, rcv)` 显式放大，
-> 实测 512 段已接近本机吞吐饱和点。窗口按段计，单段载荷约 `mtu - 28` 字节。
+> 实测 512 段已接近本机吞吐饱和点。窗口按段计，单段载荷约 `mtu - 24` 字节。
 
 详细配置说明请参考：[性能优化指南](docs/performance.md)
 
@@ -319,8 +319,8 @@ async fn main() -> kcp_ovo::KcpResult<()> {
 
 服务端使用同式的 `KcpListener::bind_with_kcp_config(addr, stream_config, kcp_config)`。
 原有构造方法保留，地址约束按 v0.8.0 迁移；`StreamConfig` 字段保持兼容。高层只支持消息模式，拒绝 `stream_mode=true`、
-零窗口或不在 `29..=65507` 内的 MTU。MTU 包含 28 字节 KCP 头，不包含 UDP/IP 头。
-发送上限按实际配置计算为 `255 * (mtu - 28)` 字节，同时消息分片数须能放入对端接收窗口。
+零窗口或不在 `25..=65507` 内的 MTU。MTU 包含 24 字节 KCP 头，不包含 UDP/IP 头。
+发送上限按实际配置计算为 `255 * (mtu - 24)` 字节，同时消息分片数须能放入对端接收窗口。
 参数不会自动协商，应用应分块发送大数据。
 后台 `StreamConfig.update_interval` 与协议 `KcpConfig.interval` 各自控制更新驱动和刷新周期；
 调参不能替代实际链路测量。完整约束见 [API 指南](docs/api-guide.md#高层协议配置)。
@@ -373,13 +373,13 @@ Rust 默认分配器。需要 mimalloc 等分配器的应用应自行添加依�
 
 ```toml
 # 默认配置（包含Stream API）
-kcp-ovo = "0.12.0"
+kcp-ovo = "0.13.0"
 
 # 仅使用底层API
-kcp-ovo = { version = "0.12.0", default-features = false }
+kcp-ovo = { version = "0.13.0", default-features = false }
 
 # 显式启用Stream API
-kcp-ovo = { version = "0.12.0", features = ["stream"] }
+kcp-ovo = { version = "0.13.0", features = ["stream"] }
 ```
 
 ## 🧪 测试
