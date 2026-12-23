@@ -1,17 +1,44 @@
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dashmap::DashMap;
-use log::error;
-use tokio::net::UdpSocket;
+use tokio::sync::Notify;
 use tokio::sync::mpsc::{Sender, error::TrySendError};
 use tokio::sync::oneshot;
 
+use super::Clinet;
 use super::state::{Lifecycle, SendCommand, drain, stopped};
-use super::{Clinet, send_with_retry};
 use crate::core::kcp::Kcp;
 use crate::{KcpError, KcpResult};
+
+/// 监听器命令到达精准唤醒器：记录有待处理命令的会话地址并唤醒单任务事件循环。
+#[derive(Clone)]
+pub(super) struct CommandWake {
+    addrs: Arc<Mutex<Vec<SocketAddr>>>,
+    notify: Arc<Notify>,
+}
+
+impl CommandWake {
+    pub(super) fn new() -> Self {
+        Self { addrs: Arc::new(Mutex::new(Vec::new())), notify: Arc::new(Notify::new()) }
+    }
+
+    #[inline]
+    pub(super) fn wake(&self, addr: SocketAddr) {
+        self.addrs.lock().expect("wake lock poisoned").push(addr);
+        self.notify.notify_one();
+    }
+
+    pub(super) fn take_into(&self, out: &mut Vec<SocketAddr>) {
+        let mut guard = self.addrs.lock().expect("wake lock poisoned");
+        out.append(&mut guard);
+    }
+
+    pub(super) async fn notified(&self) {
+        self.notify.notified().await;
+    }
+}
 
 /// 可克隆的连接发送句柄；接收和生命周期仍由 [`super::KcpStream`] 管理。
 #[derive(Clone)]
@@ -19,6 +46,7 @@ pub struct KcpSender {
     pub(super) channel: Sender<SendCommand>,
     pub(super) lifecycle: Arc<Lifecycle>,
     pub(super) mss: usize,
+    pub(super) wake: Option<(CommandWake, SocketAddr)>,
 }
 
 impl KcpSender {
@@ -42,7 +70,9 @@ impl KcpSender {
                 .channel
                 .try_send(SendCommand::Data(data))
                 .map_err(|e| KcpError::IoError(format!("stream try send err:{e}")))
-        })?
+        })??;
+        sender.notify_wake();
+        Ok(())
     }
 
     /// 等待屏障前成功入队的数据获得 KCP 确认，并输出待发 ACK/窗口通告。
@@ -59,16 +89,25 @@ impl KcpSender {
         Ok((self.clone(), data.to_vec()))
     }
 
+    #[inline]
+    fn notify_wake(&self) {
+        if let Some((wake, addr)) = &self.wake {
+            wake.wake(*addr);
+        }
+    }
+
     pub(super) async fn enqueue(&self, command: SendCommand) -> KcpResult<()> {
         match self.channel.try_reserve() {
-            Ok(permit) => self.lifecycle.with_open(|| permit.send(command)),
-            Err(TrySendError::Closed(_)) => Err(stopped("send worker stopped")),
+            Ok(permit) => self.lifecycle.with_open(|| permit.send(command))?,
+            Err(TrySendError::Closed(_)) => return Err(stopped("send worker stopped")),
             Err(TrySendError::Full(_)) => {
                 let permit =
                     self.lifecycle.reserve_open(&self.channel, "send worker stopped").await?;
-                self.lifecycle.with_open(|| permit.send(command))
+                self.lifecycle.with_open(|| permit.send(command))?;
             },
         }
+        self.notify_wake();
+        Ok(())
     }
 }
 
@@ -117,37 +156,10 @@ pub(super) struct ReceivedMessage {
     pub(super) valid: Arc<Lifecycle>,
 }
 
-/// 会话直发 UDP 输出上下文，持有所属会话生命周期与身份标识。
-#[derive(Clone)]
-pub(super) struct SessionOutput {
-    pub(super) clients: Arc<DashMap<SocketAddr, Clinet>>,
-    pub(super) session: Arc<Lifecycle>,
-    pub(super) socket: Arc<UdpSocket>,
-    pub(super) addr: SocketAddr,
-    pub(super) id: u64,
-}
-
-impl SessionOutput {
-    /// 由会话工作任务直接发送 UDP 报文；通过 `session.with_open` 与回收互斥，关闭后绝不补发。
-    pub(super) async fn send(&self, data: &[u8]) -> KcpResult<usize> {
-        let res = send_with_retry(&self.socket, Duration::from_millis(100), || {
-            self.session.with_open(|| self.socket.try_send_to(data, self.addr))
-        })
-        .await;
-        if let Err(ref e) = res
-            && self.session.is_open()
-        {
-            error!("socket.send_to err: {e}");
-            self.clients.remove_if(&self.addr, |_, client| client.id == self.id);
-        }
-        res
-    }
-}
-
 pub(super) struct CloseRequest {
-    addr: SocketAddr,
-    target: u64,
-    completed: oneshot::Sender<bool>,
+    pub(super) addr: SocketAddr,
+    pub(super) target: u64,
+    pub(super) completed: oneshot::Sender<bool>,
 }
 
 pub(super) async fn close_session(
@@ -168,9 +180,10 @@ pub(super) fn finish_close(
     clients: &DashMap<SocketAddr, Clinet>,
     lifecycle: &Lifecycle,
     request: CloseRequest,
-) {
+) -> bool {
+    let mut removed = false;
     let _ = lifecycle.with_open(|| {
-        let removed = clients
+        removed = clients
             .remove_if(&request.addr, |_, client| {
                 if client.id != request.target {
                     return false;
@@ -182,33 +195,28 @@ pub(super) fn finish_close(
             .is_some();
         let _ = request.completed.send(removed);
     });
+    removed
 }
 
 #[cfg(test)]
 mod tests {
     use std::future::{Future, poll_fn};
-    use std::io::ErrorKind;
     use std::task::Poll;
 
     use tokio::sync::mpsc;
-    use tokio::time::{Instant, timeout};
+    use tokio::time::timeout;
 
     use super::*;
     use crate::KcpConfig;
     use crate::stream::KcpListener;
     use crate::stream::state::{Diagnostics, finish_drain};
 
-    fn client(_addr: SocketAddr, id: u64) -> (Clinet, mpsc::Receiver<SendCommand>) {
-        let (data_tx, _) = mpsc::channel(1);
+    fn client(id: u64) -> (Clinet, mpsc::Receiver<SendCommand>) {
         let (channel, commands) = mpsc::channel(1);
         let client = Clinet {
-            main_handle: tokio::spawn(std::future::pending()),
-            data_tx,
-            sender: KcpSender { channel, lifecycle: Lifecycle::new(), mss: 1372 },
+            sender: KcpSender { channel, lifecycle: Lifecycle::new(), mss: 1372, wake: None },
             received: Lifecycle::new(),
-            conv: 1,
             id,
-            last_active: Instant::now(),
             diagnostics: Diagnostics::new(&Kcp::new(1, KcpConfig::fast_mode()).unwrap()),
         };
         (client, commands)
@@ -218,7 +226,7 @@ mod tests {
     async fn close_rejects_reserved_send_and_preserves_committed_result() {
         let (channel, mut commands) = mpsc::channel(1);
         let lifecycle = Lifecycle::new();
-        let sender = KcpSender { channel, lifecycle: lifecycle.clone(), mss: 1372 };
+        let sender = KcpSender { channel, lifecycle: lifecycle.clone(), mss: 1372, wake: None };
         let committed = sender.send(b"committed").await;
         let waiting = sender.send(b"waiting");
         tokio::pin!(waiting);
@@ -241,7 +249,7 @@ mod tests {
     -> Result<(), &'static str> {
         let (channel, mut commands) = mpsc::channel(1);
         let lifecycle = Lifecycle::new();
-        let sender = KcpSender { channel, lifecycle: lifecycle.clone(), mss: 1372 };
+        let sender = KcpSender { channel, lifecycle: lifecycle.clone(), mss: 1372, wake: None };
         sender.try_send(b"first").unwrap();
         let mut waiting = Box::pin(sender.send(b"cancelled"));
         assert!(
@@ -268,7 +276,7 @@ mod tests {
     async fn termination_wakes_drain_before_worker_drops_reply() -> Result<(), &'static str> {
         let (channel, mut commands) = mpsc::channel(1);
         let lifecycle = Lifecycle::new();
-        let sender = KcpSender { channel, lifecycle: lifecycle.clone(), mss: 1372 };
+        let sender = KcpSender { channel, lifecycle: lifecycle.clone(), mss: 1372, wake: None };
         let waiting = sender.drain(Duration::from_secs(60));
         tokio::pin!(waiting);
         assert!(
@@ -292,7 +300,7 @@ mod tests {
         let clients = DashMap::new();
         let lifecycle = Lifecycle::new();
         let (tx, mut requests) = mpsc::channel(1);
-        clients.insert(addr, client(addr, 1).0);
+        clients.insert(addr, client(1).0);
         let mut admitted = Box::pin(close_session(tx.clone(), lifecycle.clone(), addr, Some(1)));
         assert!(poll_fn(|cx| Poll::Ready(admitted.as_mut().poll(cx))).await.is_pending());
         let mut waiting = Box::pin(close_session(tx.clone(), lifecycle.clone(), addr, Some(1)));
@@ -303,7 +311,7 @@ mod tests {
         assert!(admitted.await.unwrap());
         assert!(requests.try_recv().is_err());
 
-        clients.insert(addr, client(addr, 2).0);
+        clients.insert(addr, client(2).0);
         let mut cancelled = Box::pin(close_session(tx, lifecycle.clone(), addr, Some(2)));
         assert!(poll_fn(|cx| Poll::Ready(cancelled.as_mut().poll(cx))).await.is_pending());
         drop(cancelled);
@@ -335,7 +343,7 @@ mod tests {
         let kcp = Kcp::new(1, KcpConfig::fast_mode()).unwrap();
         for committed in [false, true] {
             let clients = DashMap::new();
-            let (session, mut commands) = client(addr, 1);
+            let (session, mut commands) = client(1);
             let session_lifetime = session.sender.lifecycle.clone();
             let mut drain = Box::pin(session.sender.drain(Duration::from_secs(60)));
             assert!(poll_fn(|cx| Poll::Ready(drain.as_mut().poll(cx))).await.is_pending());
@@ -376,7 +384,7 @@ mod tests {
             lifecycle: lifecycle.clone(),
         };
         for id in 0..1000 {
-            let (session, _) = client(addr, id);
+            let (session, _) = client(id);
             let previous = Arc::downgrade(&session.received);
             messages
                 .send(ReceivedMessage {
@@ -402,7 +410,7 @@ mod tests {
             if let Some((data, _)) = received {
                 assert_eq!(data, id.to_le_bytes());
             } else {
-                let (next, _) = client(addr, id + 1);
+                let (next, _) = client(id + 1);
                 messages
                     .send(ReceivedMessage {
                         data: b"next".to_vec(),
@@ -418,59 +426,5 @@ mod tests {
             assert!(previous.upgrade().is_none(), "closed instance retained historical state");
             assert!(clients.is_empty());
         }
-    }
-
-    #[tokio::test]
-    async fn queued_udp_output_is_discarded_after_close_and_address_reuse() {
-        timeout(Duration::from_secs(2), async {
-            let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let addr = peer.local_addr().unwrap();
-            let clients = Arc::new(DashMap::new());
-            let first_session = {
-                let (c, _) = client(addr, 1);
-                let life = c.sender.lifecycle.clone();
-                clients.insert(addr, c);
-                life
-            };
-            let first_out = SessionOutput {
-                clients: clients.clone(),
-                session: first_session,
-                socket: socket.clone(),
-                addr,
-                id: 1,
-            };
-            assert_eq!(first_out.send(b"before close").await.unwrap(), b"before close".len());
-            let mut packet = [0; 1500];
-            let size = peer.recv(&mut packet).await.unwrap();
-            assert_eq!(&packet[..size], b"before close");
-
-            let lifecycle = Lifecycle::new();
-            let (completed, closed) = oneshot::channel();
-            finish_close(&clients, &lifecycle, CloseRequest { addr, target: 1, completed });
-            assert!(closed.await.unwrap());
-            let second_session = {
-                let (c, _) = client(addr, 2);
-                let life = c.sender.lifecycle.clone();
-                clients.insert(addr, c);
-                life
-            };
-            let second_out = SessionOutput {
-                clients: clients.clone(),
-                session: second_session,
-                socket: socket.clone(),
-                addr,
-                id: 2,
-            };
-            assert!(first_out.send(b"stale output").await.is_err());
-            assert_eq!(second_out.send(b"current output").await.unwrap(), b"current output".len());
-            let size = peer.recv(&mut packet).await.unwrap();
-            assert_eq!(&packet[..size], b"current output");
-            assert!(
-                matches!(peer.try_recv(&mut packet), Err(error) if error.kind() == ErrorKind::WouldBlock)
-            );
-        })
-        .await
-        .unwrap();
     }
 }

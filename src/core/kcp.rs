@@ -412,6 +412,12 @@ impl Kcp {
     }
 
     #[cfg(feature = "stream")]
+    #[inline]
+    pub(crate) fn needs_window_tell(&self) -> bool {
+        (self.probe & IKCP_ASK_TELL) != 0
+    }
+
+    #[cfg(feature = "stream")]
     pub(crate) async fn flush_or_update<S: DirectSender>(
         &mut self,
         current: u64,
