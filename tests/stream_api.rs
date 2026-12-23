@@ -301,8 +301,14 @@ async fn client_backpressure_keeps_protocol_progress_and_drains_messages() {
     timeout(Duration::from_secs(3), async {
         loop {
             let (size, _) = peer.recv_from(&mut buf).await.unwrap();
-            if size >= 24 && buf[4] == u8::from(kcp_ovo::KcpCmd::Push) {
-                assert_eq!(&buf[24..size], b"request");
+            let pushes: Vec<_> = common::split_segments(&buf[..size])
+                .into_iter()
+                .filter(|(h, _)| h.cmd == kcp_ovo::KcpCmd::Push)
+                .collect();
+            if !pushes.is_empty() {
+                for (_, payload) in pushes {
+                    assert_eq!(payload, b"request");
+                }
                 break;
             }
         }
@@ -724,6 +730,62 @@ async fn foreign_conversation_does_not_replace_active_session() {
             let (got, addr) = listener.recv().await.unwrap();
             assert_eq!(got, sn.to_be_bytes());
             assert_eq!(addr, peer.local_addr().unwrap());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn listener_and_stream_accept_coalesced_c_kcp_datagrams() {
+    timeout(Duration::from_secs(3), async {
+        // 1. KcpListener 首包即为多段合包（Wins + 3 条 Push），一次性建立会话并交付全部消息
+        let mut listener = KcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut first_datagram = common::stress::control_packet(77, kcp_ovo::KcpCmd::Wins, 128);
+        first_datagram.extend_from_slice(&common::stress::push_packet(77, 0, b"alpha"));
+        first_datagram.extend_from_slice(&common::stress::push_packet(77, 1, b"beta"));
+        first_datagram.extend_from_slice(&common::stress::push_packet(77, 2, b"gamma"));
+        peer.send_to(&first_datagram, listener.local_addr()).await.unwrap();
+
+        let expected = [b"alpha".as_slice(), b"beta".as_slice(), b"gamma".as_slice()];
+        let mut peer_addr = None;
+        for want in expected {
+            let (got, addr) = listener.recv().await.unwrap();
+            assert_eq!(got, want);
+            peer_addr = Some(addr);
+        }
+        let peer_addr = peer_addr.unwrap();
+
+        // 2. KcpListener 连续发多条小消息，真实 UDP 侧收到的应是合包数据报
+        for msg in [b"r1".as_slice(), b"r2".as_slice(), b"r3".as_slice()] {
+            listener.send_to(msg, peer_addr).await.unwrap();
+        }
+        let mut buf = [0u8; 1500];
+        let mut got_replies = Vec::new();
+        while got_replies.len() < 3 {
+            let (size, _) = peer.recv_from(&mut buf).await.unwrap();
+            for (h, payload) in common::split_segments(&buf[..size]) {
+                if h.cmd == kcp_ovo::KcpCmd::Push {
+                    got_replies.push(payload);
+                }
+            }
+        }
+        assert_eq!(got_replies, vec![b"r1".to_vec(), b"r2".to_vec(), b"r3".to_vec()]);
+
+        // 3. KcpStream 接收单 UDP 数据报中的多段合包并完整交付
+        let raw_server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut stream = KcpStream::connect(raw_server.local_addr().unwrap()).await.unwrap();
+        let (size, client_addr) = raw_server.recv_from(&mut buf).await.unwrap();
+        let conv = common::split_segments(&buf[..size])[0].0.conv;
+
+        let mut coalesced = common::stress::push_packet(conv, 0, b"first");
+        coalesced.extend_from_slice(&common::stress::push_packet(conv, 1, b"second"));
+        coalesced.extend_from_slice(&common::stress::push_packet(conv, 2, b"third"));
+        raw_server.send_to(&coalesced, client_addr).await.unwrap();
+
+        for want in [b"first".as_slice(), b"second".as_slice(), b"third".as_slice()] {
+            assert_eq!(stream.recv().await.unwrap(), want);
         }
     })
     .await

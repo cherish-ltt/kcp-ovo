@@ -79,6 +79,25 @@ impl KcpPacketHeader {
         buf.extend_from_slice(&self.encode_array());
         Ok(buf)
     }
+
+    /// 只读校验整个 UDP 数据报是否由 1 个或多个合法 KCP 段无缝拼接而成，并返回首段头部。
+    #[inline]
+    pub(crate) fn validate_datagram(mut data: &[u8]) -> KcpResult<Self> {
+        let first = Self::read_slice(data)?;
+        let mut cur = first;
+        loop {
+            let rest = &data[IKCP_OVERHEAD..];
+            let declared = cur.len as usize;
+            if rest.len() < declared {
+                return Err(KcpError::IncompleteData(IncompleteDataType::Payload));
+            }
+            data = &rest[declared..];
+            if data.is_empty() {
+                return Ok(first);
+            }
+            cur = Self::read_slice(data)?;
+        }
+    }
 }
 
 /// 完整的KCP数据包
@@ -215,5 +234,45 @@ mod tests {
     #[test]
     fn test_incomplete_data() {
         assert!(KcpPacketHeader::from_bytes(&mut &[][..]).is_err());
+    }
+
+    #[test]
+    fn test_validate_datagram_coalesced_and_malformed() {
+        let seg1 = PacketBuilder::new(0x11223344)
+            .command(KcpCmd::Ack)
+            .window(64)
+            .timestamp(100)
+            .sequence(1)
+            .unacknowledged(2)
+            .build();
+        let seg2 = PacketBuilder::new(0x11223344)
+            .command(KcpCmd::Push)
+            .window(64)
+            .timestamp(100)
+            .sequence(2)
+            .unacknowledged(2)
+            .data(b"hello".to_vec())
+            .build();
+
+        let mut datagram = seg1.to_bytes().unwrap();
+        datagram.extend_from_slice(&seg2.to_bytes().unwrap());
+
+        let first = KcpPacketHeader::validate_datagram(&datagram).unwrap();
+        assert_eq!(first, seg1.header);
+
+        // 末尾多 1 字节垃圾 -> 整包拒绝
+        let mut with_trailing = datagram.clone();
+        with_trailing.push(0x00);
+        assert!(KcpPacketHeader::validate_datagram(&with_trailing).is_err());
+
+        // 第二段载荷被截断 -> 整包拒绝
+        let mut truncated = datagram.clone();
+        truncated.pop();
+        assert!(KcpPacketHeader::validate_datagram(&truncated).is_err());
+
+        // 第二段命令字非法 -> 整包拒绝
+        let mut bad_cmd = datagram;
+        bad_cmd[IKCP_OVERHEAD + 4] = 99;
+        assert!(KcpPacketHeader::validate_datagram(&bad_cmd).is_err());
     }
 }

@@ -309,8 +309,12 @@ impl Sink {
         self.out.lock().unwrap().clear();
     }
 
-    /// 统计指定命令字被发出的次数
+    /// 统计指定命令字被发出的次数（遍历合包数据报内的全部段）
     pub fn count_cmd(&self, cmd: KcpCmd) -> usize {
-        self.emitted().iter().filter(|p| super::parse_cmd(p) == Some(cmd)).count()
+        self.emitted()
+            .iter()
+            .flat_map(|p| super::split_segments(p))
+            .filter(|(h, _)| h.cmd == cmd)
+            .count()
     }
 }

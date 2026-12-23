@@ -66,11 +66,11 @@ async fn repeated_peek_and_incomplete_recv_preserve_message_boundaries() {
     let mss = (config.mtu as usize) - kcp_ovo::helper::IKCP_OVERHEAD;
     let mut sender = Sink::new(config.clone());
     let receiver = Sink::new(config);
-    let first = Rng::new(0x2570).bytes(mss * 2 + 3);
-    let second = b"next message";
+    let first = Rng::new(0x2570).bytes(mss * 2 + mss / 2);
+    let second = vec![b's'; mss];
     sender.kcp.borrow_mut().input(&control_packet(1, KcpCmd::Wins, 128)).unwrap();
     sender.kcp.borrow_mut().send(&first).unwrap();
-    sender.kcp.borrow_mut().send(second).unwrap();
+    sender.kcp.borrow_mut().send(&second).unwrap();
     sender.update(0).await.unwrap();
     let packets = sender.emitted();
     assert_eq!(packets.len(), 4);
@@ -276,4 +276,53 @@ async fn ordering_is_preserved() {
 
     let got = sim.drain_a_to_b(6000).await.unwrap();
     assert_same(&got, &expect);
+}
+
+/// 连续小消息在单次 flush 中自动合包发送，单包不超过 MTU 且完整保序交付
+#[tokio::test]
+async fn small_messages_coalesce_within_mtu_and_deliver_exact() {
+    for cfg in [
+        KcpConfig { mtu: 160, ..KcpConfig::fast_mode() },
+        KcpConfig { mtu: 160, ..KcpConfig::stream_mode() },
+    ] {
+        let mut sender = Sink::new(cfg.clone());
+        let mut receiver = Sink::new(cfg.clone());
+        sender.kcp.borrow_mut().input(&control_packet(1, KcpCmd::Wins, 128)).unwrap();
+
+        let messages: Vec<Vec<u8>> = (0..12u8).map(|i| vec![i; 10]).collect();
+        for msg in &messages {
+            sender.kcp.borrow_mut().send(msg).unwrap();
+        }
+        sender.update(0).await.unwrap();
+
+        let datagrams = sender.emitted();
+        assert!(
+            datagrams.len() < messages.len(),
+            "12 条小消息在 mtu=160 下应自动合包，实际发出了 {} 个数据报",
+            datagrams.len()
+        );
+        assert!(datagrams.len() >= 2, "总长度超出 mtu=160 时应拆分为多个数据报");
+
+        for dgram in &datagrams {
+            assert!(dgram.len() <= 160, "数据报长度 {} 超出 MTU 160", dgram.len());
+            receiver.kcp.borrow_mut().input(dgram).unwrap();
+        }
+        receiver.update(20).await.unwrap();
+        let ack_datagrams = receiver.emitted();
+        assert!(ack_datagrams.len() < messages.len(), "多个待发 ACK 也应自动合包");
+        for ack_dgram in &ack_datagrams {
+            assert!(ack_dgram.len() <= 160);
+            sender.kcp.borrow_mut().input(ack_dgram).unwrap();
+        }
+        assert_eq!(sender.kcp.borrow().waitsnd(), 0, "所有合包发送的段应全部被确认");
+
+        if cfg.stream_mode {
+            let expected: Vec<u8> = messages.into_iter().flatten().collect();
+            assert_eq!(receiver.kcp.borrow_mut().recv().unwrap(), expected);
+        } else {
+            for expected in &messages {
+                assert_eq!(&receiver.kcp.borrow_mut().recv().unwrap(), expected);
+            }
+        }
+    }
 }

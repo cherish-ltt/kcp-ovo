@@ -84,13 +84,38 @@ async fn mismatched_payload_lengths_leave_connection_unchanged() {
             sink.kcp.borrow_mut().input(&push_packet(1, 0, b"ok")).unwrap();
             assert_eq!(&sink.kcp.borrow_mut().recv().unwrap()[..], b"ok");
         }
-        let mut sink = Sink::new(cfg);
-        let mut combined = push_packet(1, 0, b"a");
-        combined.extend_from_slice(&push_packet(1, 1, b"b"));
-        assert!(sink.kcp.borrow_mut().input(&combined).is_err());
+        // 多段合包后附带截断或畸形尾部时，必须整包原子拒绝，不得污染状态
+        let mut sink = Sink::new(cfg.clone());
+        let mut bad_tail = push_packet(1, 0, b"a");
+        bad_tail.extend_from_slice(&push_packet(1, 1, b"b"));
+        bad_tail.push(0xFF);
+        assert!(sink.kcp.borrow_mut().input(&bad_tail).is_err());
         assert_eq!(sink.kcp.borrow().rcv_nxt, 0);
+        assert!(!sink.kcp.borrow().peer_seen);
         sink.update(0).await.unwrap();
         assert_eq!(sink.count_cmd(KcpCmd::Ack), 0);
+
+        let mut bad_second = push_packet(1, 0, b"a");
+        let mut seg2 = push_packet(1, 1, b"bc");
+        seg2[20..24].copy_from_slice(&5u32.to_le_bytes());
+        bad_second.extend_from_slice(&seg2);
+        assert!(sink.kcp.borrow_mut().input(&bad_second).is_err());
+        assert_eq!(sink.kcp.borrow().rcv_nxt, 0);
+        assert!(!sink.kcp.borrow().peer_seen);
+        sink.update(20).await.unwrap();
+        assert_eq!(sink.count_cmd(KcpCmd::Ack), 0);
+
+        // 合法的多段合包仍可正常接收并完整交付
+        let mut valid_coalesced = push_packet(1, 0, b"a");
+        valid_coalesced.extend_from_slice(&push_packet(1, 1, b"b"));
+        sink.kcp.borrow_mut().input(&valid_coalesced).unwrap();
+        assert_eq!(sink.kcp.borrow().rcv_nxt, 2);
+        if cfg.stream_mode {
+            assert_eq!(&sink.kcp.borrow_mut().recv().unwrap()[..], b"ab");
+        } else {
+            assert_eq!(&sink.kcp.borrow_mut().recv().unwrap()[..], b"a");
+            assert_eq!(&sink.kcp.borrow_mut().recv().unwrap()[..], b"b");
+        }
     }
 }
 /// 任意长度的随机字节都不得让 input 崩溃

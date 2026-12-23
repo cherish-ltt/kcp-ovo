@@ -791,10 +791,7 @@ impl ListenerLoop {
                     return false;
                 },
             };
-            let mut packet = &buf[..size];
-            if let Ok((header, payload)) = KcpPacketHeader::from_bytes(&mut packet)
-                && payload.len() == header.len as usize
-            {
+            if let Ok(header) = KcpPacketHeader::validate_datagram(&buf[..size]) {
                 let ready = match self.sessions.get(&addr) {
                     Some(s) => s.conv == header.conv,
                     None => self.admit_session(addr, header.conv, batch_now),

@@ -526,12 +526,26 @@ impl Solo {
     }
 }
 
-/// 解析一个数据包的命令字，用于断言控制帧种类
+/// 解析一个数据报首段的命令字，用于断言控制帧种类
 pub fn parse_cmd(packet: &[u8]) -> Option<kcp_ovo::KcpCmd> {
     if packet.len() < kcp_ovo::helper::IKCP_OVERHEAD {
         return None;
     }
     kcp_ovo::KcpCmd::try_from(packet[4]).ok()
+}
+
+/// 将单个 UDP 数据报中合包的全部 KCP 段拆解为 `(header, payload)` 列表
+pub fn split_segments(mut datagram: &[u8]) -> Vec<(kcp_ovo::helper::KcpPacketHeader, Vec<u8>)> {
+    let mut segments = Vec::new();
+    while !datagram.is_empty() {
+        let (header, rest) = kcp_ovo::helper::KcpPacketHeader::from_bytes(&mut datagram)
+            .expect("valid coalesced KCP datagram");
+        let len = header.len as usize;
+        assert!(rest.len() >= len, "truncated KCP segment payload");
+        segments.push((header, rest[..len].to_vec()));
+        datagram = &rest[len..];
+    }
+    segments
 }
 
 /// FNV-1a 校验和，用于内容一致性断言

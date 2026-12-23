@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -21,6 +22,7 @@ struct Peer {
     socket: UdpSocket,
     addr: SocketAddr,
     conv: u32,
+    pending: VecDeque<(KcpPacketHeader, Vec<u8>)>,
 }
 
 impl Peer {
@@ -30,12 +32,12 @@ impl Peer {
         let mut buf = [0; 1500];
         let (len, addr) = timeout(LIMIT, socket.recv_from(&mut buf)).await.unwrap().unwrap();
         let (header, _) = KcpPacketHeader::from_bytes(&mut &buf[..len]).unwrap();
-        (Self { socket, addr, conv: header.conv }, stream)
+        (Self { socket, addr, conv: header.conv, pending: VecDeque::new() }, stream)
     }
 
     async fn listener(listener: &mut KcpListener, conv: u32) -> Self {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let peer = Self { socket, addr: listener.local_addr(), conv };
+        let mut peer = Self { socket, addr: listener.local_addr(), conv, pending: VecDeque::new() };
         peer.socket.send_to(&push_packet(conv, 0, b"hello"), peer.addr).await.unwrap();
         let (data, addr) = timeout(LIMIT, listener.recv()).await.unwrap().unwrap();
         assert_eq!(data, b"hello");
@@ -44,16 +46,18 @@ impl Peer {
         peer
     }
 
-    async fn receive(&self, cmd: KcpCmd) -> (KcpPacketHeader, Vec<u8>) {
+    async fn receive(&mut self, cmd: KcpCmd) -> (KcpPacketHeader, Vec<u8>) {
         timeout(LIMIT, async {
             let mut buf = [0; 1500];
             loop {
+                while let Some((header, payload)) = self.pending.pop_front() {
+                    if header.conv == self.conv && header.cmd == cmd {
+                        return (header, payload);
+                    }
+                }
                 let (len, addr) = self.socket.recv_from(&mut buf).await.unwrap();
                 assert_eq!(addr, self.addr);
-                let (header, payload) = KcpPacketHeader::from_bytes(&mut &buf[..len]).unwrap();
-                if header.conv == self.conv && header.cmd == cmd {
-                    return (header, payload.to_vec());
-                }
+                self.pending.extend(common::split_segments(&buf[..len]));
             }
         })
         .await
@@ -96,7 +100,7 @@ async fn idle_stream_can_drain() {
 
 #[tokio::test]
 async fn queued_messages_and_lost_ack_cannot_complete_drain_early() {
-    let (peer, mut stream) = Peer::stream().await;
+    let (mut peer, mut stream) = Peer::stream().await;
     for byte in 0..4 {
         stream.try_send(&[byte]).unwrap();
     }
@@ -136,7 +140,7 @@ async fn queued_messages_and_lost_ack_cannot_complete_drain_early() {
 
 #[tokio::test]
 async fn cancellation_keeps_data_and_later_sends_do_not_extend_the_barrier() {
-    let (peer, mut stream) = Peer::stream().await;
+    let (mut peer, mut stream) = Peer::stream().await;
     stream.send(b"before").await.unwrap();
     let (header, data) = {
         let cancelled = stream.drain(LIMIT);
@@ -165,7 +169,7 @@ async fn cancellation_keeps_data_and_later_sends_do_not_extend_the_barrier() {
 
 #[tokio::test]
 async fn deadline_includes_waiting_for_a_full_command_queue() {
-    let (peer, mut stream) = Peer::stream().await;
+    let (mut peer, mut stream) = Peer::stream().await;
     stream.send(b"unconfirmed").await.unwrap();
     let blocked = stream.drain(LIMIT);
     tokio::pin!(blocked);
@@ -187,7 +191,7 @@ async fn deadline_includes_waiting_for_a_full_command_queue() {
 #[tokio::test]
 async fn blackhole_times_out_without_discarding_data_and_zero_window_waits() {
     for zero_window in [false, true] {
-        let (peer, mut stream) = Peer::stream().await;
+        let (mut peer, mut stream) = Peer::stream().await;
         stream.send(b"first").await.unwrap();
         let (first, _) = peer.receive(KcpCmd::Push).await;
         if zero_window {
@@ -212,7 +216,7 @@ async fn blackhole_times_out_without_discarding_data_and_zero_window_waits() {
 #[tokio::test]
 async fn close_and_drop_wake_client_and_listener_waiters() {
     for explicit_close in [false, true] {
-        let (peer, mut stream) = Peer::stream().await;
+        let (mut peer, mut stream) = Peer::stream().await;
         stream.send(b"unconfirmed").await.unwrap();
         let waiting = stream.drain(LIMIT);
         tokio::pin!(waiting);
@@ -226,7 +230,7 @@ async fn close_and_drop_wake_client_and_listener_waiters() {
         assert_eq!(error.kind(), KcpErrorKind::IoError);
 
         let mut listener = KcpListener::bind("127.0.0.1:0").await.unwrap();
-        let peer = Peer::listener(&mut listener, 41).await;
+        let mut peer = Peer::listener(&mut listener, 41).await;
         let addr = peer.socket.local_addr().unwrap();
         listener.send_to(b"unconfirmed", addr).await.unwrap();
         let waiting = listener.drain_to(addr, LIMIT);
@@ -280,7 +284,7 @@ async fn listener_waits_for_confirmations_and_captures_missing_sessions_at_call_
     let missing = listener.drain_to(addr, LIMIT);
     socket.send_to(&push_packet(41, 0, b"hello"), listener.local_addr()).await.unwrap();
     timeout(LIMIT, listener.recv()).await.unwrap().unwrap();
-    let peer = Peer { socket, addr: listener.local_addr(), conv: 41 };
+    let mut peer = Peer { socket, addr: listener.local_addr(), conv: 41, pending: VecDeque::new() };
     peer.receive(KcpCmd::Ack).await;
     assert_eq!(missing.await.unwrap_err().kind(), KcpErrorKind::IoError);
     listener.send_to(b"reply", addr).await.unwrap();
@@ -305,7 +309,7 @@ async fn listener_waits_for_confirmations_and_captures_missing_sessions_at_call_
 #[tokio::test]
 async fn listener_timeout_and_cancellation_preserve_a_zero_window_queue() {
     let mut listener = KcpListener::bind("127.0.0.1:0").await.unwrap();
-    let peer = Peer::listener(&mut listener, 41).await;
+    let mut peer = Peer::listener(&mut listener, 41).await;
     let addr = peer.socket.local_addr().unwrap();
     listener.send_to(b"first", addr).await.unwrap();
     let (first, data) = peer.receive(KcpCmd::Push).await;
@@ -334,7 +338,7 @@ async fn listener_timeout_and_cancellation_preserve_a_zero_window_queue() {
 #[tokio::test]
 async fn stalled_listener_drain_and_receive_backlog_do_not_block_twenty_clients() {
     let mut listener = KcpListener::bind("127.0.0.1:0").await.unwrap();
-    let peer = Peer::listener(&mut listener, 41).await;
+    let mut peer = Peer::listener(&mut listener, 41).await;
     let stalled_addr = peer.socket.local_addr().unwrap();
     for sn in 1..=65 {
         peer.socket.send_to(&push_packet(peer.conv, sn, b"backlog"), peer.addr).await.unwrap();
@@ -393,7 +397,7 @@ async fn stalled_listener_drain_and_receive_backlog_do_not_block_twenty_clients(
 
 #[tokio::test]
 async fn client_receive_backpressure_preserves_outgoing_drain_and_message_order() {
-    let (peer, mut stream) = Peer::stream().await;
+    let (mut peer, mut stream) = Peer::stream().await;
     for sn in 0..65 {
         peer.socket.send_to(&push_packet(peer.conv, sn, &[sn as u8]), peer.addr).await.unwrap();
         let (ack, _) = peer.receive(KcpCmd::Ack).await;
@@ -415,7 +419,7 @@ async fn client_receive_backpressure_preserves_outgoing_drain_and_message_order(
 
 #[tokio::test]
 async fn drain_flushes_the_last_ack_before_immediate_close() {
-    let (peer, mut stream) = Peer::stream().await;
+    let (mut peer, mut stream) = Peer::stream().await;
     peer.socket.send_to(&push_packet(peer.conv, 0, b"last"), peer.addr).await.unwrap();
     assert_eq!(timeout(LIMIT, stream.recv()).await.unwrap().unwrap(), b"last");
     timeout(LIMIT, stream.drain(LIMIT)).await.unwrap().unwrap();
@@ -425,7 +429,7 @@ async fn drain_flushes_the_last_ack_before_immediate_close() {
 
     let mut listener = KcpListener::bind("127.0.0.1:0").await.unwrap();
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let peer = Peer { socket, addr: listener.local_addr(), conv: 41 };
+    let mut peer = Peer { socket, addr: listener.local_addr(), conv: 41, pending: VecDeque::new() };
     peer.socket.send_to(&push_packet(peer.conv, 0, b"last"), peer.addr).await.unwrap();
     let (data, addr) = timeout(LIMIT, listener.recv()).await.unwrap().unwrap();
     assert_eq!(data, b"last");
@@ -437,7 +441,7 @@ async fn drain_flushes_the_last_ack_before_immediate_close() {
 
 #[tokio::test]
 async fn drain_flushes_cumulative_confirmation_after_receive_backpressure_before_close() {
-    let (peer, mut stream) = Peer::stream().await;
+    let (mut peer, mut stream) = Peer::stream().await;
     let count = CHANNEL_SIZE as u32 + kcp_ovo::KcpConfig::fast_mode().rcv_wnd as u32 + 1;
     let mut last_una = 0;
     for first in (0..count).step_by(16) {

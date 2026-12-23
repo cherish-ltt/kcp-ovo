@@ -367,13 +367,16 @@ mod tests {
             receiver.input(&packet).unwrap();
         }
         receiver.update(0).await.unwrap();
+        let datagram = packets.try_recv().unwrap();
+        let mut rest = datagram.as_slice();
         for sn in 0..2 {
-            let (header, _) =
-                KcpPacketHeader::from_bytes(&mut packets.try_recv().unwrap().as_slice()).unwrap();
+            let (header, tail) = KcpPacketHeader::from_bytes(&mut rest).unwrap();
             assert_eq!(header.cmd, KcpCmd::Ack);
             assert_eq!(header.sn, sn);
             assert_eq!(header.una, 1);
+            rest = &tail[header.len as usize..];
         }
+        assert!(rest.is_empty());
         assert!(packets.try_recv().is_err());
         for byte in 0..2 {
             assert_eq!(receiver.recv().unwrap().as_slice(), &[byte]);

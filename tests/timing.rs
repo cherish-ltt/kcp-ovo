@@ -120,8 +120,12 @@ async fn output_error_mid_batch_recovers_data_and_acknowledgements() {
     use kcp_ovo::KcpError;
 
     for failed_cmd in [KcpCmd::Push, KcpCmd::Ack] {
-        let mut sender = Sink::new(KcpConfig::fast_mode());
-        let mut receiver = Sink::new(KcpConfig::fast_mode());
+        // mtu=40 (mss=16) 使每个 16 字节 Push 段与每个 24 字节 Ack 段各占一个数据报，
+        // 从而稳定复现多数据报批次中途 output 失败与恢复。
+        let cfg = KcpConfig { mtu: 40, ..KcpConfig::fast_mode() };
+        let mss = cfg.mtu as usize - kcp_ovo::helper::IKCP_OVERHEAD;
+        let mut sender = Sink::new(cfg.clone());
+        let mut receiver = Sink::new(cfg);
         sender
             .kcp
             .borrow_mut()
@@ -143,7 +147,7 @@ async fn output_error_mid_batch_recovers_data_and_acknowledgements() {
                 Ok(data.len())
             }
         });
-        let expected = vec![b"first".to_vec(), b"second".to_vec(), b"third".to_vec()];
+        let expected = vec![vec![1u8; mss], vec![2u8; mss], vec![3u8; mss]];
         for message in &expected {
             sender.kcp.borrow_mut().send(message).unwrap();
         }
@@ -303,8 +307,10 @@ async fn cancelled_output_retains_callback_and_pending_ack() {
     ready.store(true, Ordering::SeqCst);
     kcp.update(20).await.unwrap();
     let packets = emitted.lock().unwrap();
-    assert!(packets.iter().any(|p| common::parse_cmd(p) == Some(KcpCmd::Ack)));
-    assert!(packets.iter().any(|p| common::parse_cmd(p) == Some(KcpCmd::Push)));
+    let cmds: Vec<_> =
+        packets.iter().flat_map(|p| common::split_segments(p)).map(|(h, _)| h.cmd).collect();
+    assert!(cmds.contains(&KcpCmd::Ack));
+    assert!(cmds.contains(&KcpCmd::Push));
 }
 
 #[tokio::test]
@@ -314,7 +320,9 @@ async fn cancelled_batch_keeps_successful_segment_state() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::task::Poll;
 
-    let mut kcp = kcp_ovo::core::kcp::Kcp::new(1, KcpConfig::fast_mode()).unwrap();
+    let cfg = KcpConfig::fast_mode();
+    let mss = cfg.mtu as usize - kcp_ovo::helper::IKCP_OVERHEAD;
+    let mut kcp = kcp_ovo::core::kcp::Kcp::new(1, cfg).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let ready = Arc::new(AtomicBool::new(false));
     let count = calls.clone();
@@ -335,8 +343,8 @@ async fn cancelled_batch_keeps_successful_segment_state() {
         }
     });
     kcp.input(&common::stress::control_packet(1, KcpCmd::Wins, 128)).unwrap();
-    kcp.send(b"a").unwrap();
-    kcp.send(b"b").unwrap();
+    kcp.send(&vec![b'a'; mss]).unwrap();
+    kcp.send(&vec![b'b'; mss]).unwrap();
     let mut update = Box::pin(kcp.update(0));
     poll_fn(|cx| {
         assert!(update.as_mut().poll(cx).is_pending());
@@ -386,6 +394,7 @@ async fn distinct_reordered_acks_trigger_fast_retransmit_before_rto() {
         for fastresend in [0, 1, 2] {
             let mut config = KcpConfig::fast_mode();
             config.fastresend = fastresend;
+            let mss = config.mtu as usize - kcp_ovo::helper::IKCP_OVERHEAD;
             let mut sender = Sink::new(config.clone());
             let mut receiver = Sink::new(config);
             sender.kcp.borrow_mut().snd_nxt = start_sn;
@@ -397,7 +406,7 @@ async fn distinct_reordered_acks_trigger_fast_retransmit_before_rto() {
                 .input(&common::stress::control_packet(1, KcpCmd::Wins, 128))
                 .unwrap();
             for _ in 0..4 {
-                sender.kcp.borrow_mut().send(b"x").unwrap();
+                sender.kcp.borrow_mut().send(&vec![b'x'; mss]).unwrap();
             }
             sender.update(0).await.unwrap();
             let sent = sender.emitted();
@@ -407,7 +416,12 @@ async fn distinct_reordered_acks_trigger_fast_retransmit_before_rto() {
                 receiver.kcp.borrow_mut().input(packet).unwrap();
             }
             receiver.update(20).await.unwrap();
-            let acks = receiver.emitted();
+            let acks: Vec<Vec<u8>> = receiver
+                .emitted()
+                .iter()
+                .flat_map(|p| common::split_segments(p))
+                .map(|(h, _)| kcp_ovo::helper::KcpPacket::new_without_data(h).to_bytes().unwrap())
+                .collect();
             assert_eq!(acks.len(), 3);
             for _ in 0..3 {
                 sender.kcp.borrow_mut().input(&acks[0]).unwrap();

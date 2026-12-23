@@ -33,9 +33,10 @@ async fn receive(socket: &UdpSocket, cmd: KcpCmd) -> (KcpPacketHeader, Vec<u8>, 
         let mut buffer = vec![0; 65_535];
         loop {
             let (size, addr) = socket.recv_from(&mut buffer).await.unwrap();
-            let (header, payload) = KcpPacketHeader::from_bytes(&mut &buffer[..size]).unwrap();
-            if header.cmd == cmd {
-                return (header, payload.to_vec(), addr);
+            for (header, payload) in common::split_segments(&buffer[..size]) {
+                if header.cmd == cmd {
+                    return (header, payload, addr);
+                }
             }
         }
     })
@@ -199,8 +200,19 @@ async fn full_fifo_keeps_receiving_and_excludes_cancelled_and_post_barrier_sends
         barrier.await.unwrap();
         queued.await.unwrap();
         let mut next = 1;
+        let mut pending = std::collections::VecDeque::new();
+        let mut buffer = vec![0; 65_535];
         while next <= CHANNEL_SIZE + 1 {
-            let (header, payload, _) = receive(&peer, KcpCmd::Push).await;
+            if pending.is_empty() {
+                let (size, _) = peer.recv_from(&mut buffer).await.unwrap();
+                pending.extend(
+                    common::split_segments(&buffer[..size])
+                        .into_iter()
+                        .filter(|(h, _)| h.cmd == KcpCmd::Push),
+                );
+                continue;
+            }
+            let (header, payload) = pending.pop_front().unwrap();
             if header.sn < next as u32 {
                 continue;
             }
@@ -371,7 +383,12 @@ async fn old_listener_operations_cannot_migrate_to_recreated_address() {
         assert!(captured.await.is_err());
         assert!(captured_drain.await.is_err());
         sender.send_to(b"new only", target).await.unwrap();
-        let (header, payload, _) = receive(&peer, KcpCmd::Push).await;
+        let (header, payload) = loop {
+            let (header, payload, _) = receive(&peer, KcpCmd::Push).await;
+            if header.conv == 50 {
+                break (header, payload);
+            }
+        };
         assert_eq!(header.conv, 50);
         assert_eq!(header.sn, 0);
         assert_eq!(payload, b"new only");
