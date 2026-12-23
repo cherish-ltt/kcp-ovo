@@ -63,6 +63,11 @@ Stream 的发送接口成功表示数据已进入本地队列，并非对端已�
 
 监听器默认最多保留 1024 个会话，并在 300 秒未收到有效报文后回收会话；可通过 `StreamConfig` 的 `max_sessions` 和 `session_idle_timeout` 调整，两者必须大于零，`update_interval` 也必须大于零。会话被回收后，空闲客户端需要重新连接。客户端按解析出的第一个地址选择 IPv4 或 IPv6，不会自动尝试后续地址。使用 `StreamConfig` 结构体字面量时，请通过 `..Default::default()` 填充未指定的字段。
 
+### v0.12.0 更新
+
+将 `KcpListener` 重构为单任务多路复用事件循环，移除每会话异步任务、入站转发通道与二次整包拷贝，并补充满窗重开即时 `WINS` 通告，同配置下高层单向吞吐实测提升 **3.5x ~ 12.1x** 且监听器队列丢包归零，同时保持全部公开 API、Trait 实现及 28 字节 KCP 线格式 100% 兼容。变更与升级注意见
+[v0.12.0 发布说明](.version/RELEASE-v0.12.0.md)。
+
 ### v0.11.0 更新
 
 完成高层流零分配直出通道、无锁生命周期快路径、批处理边界缺陷修复与核心/队列代码精简，
@@ -120,7 +125,7 @@ DNS 在后台解析。字符串字面量与 `SocketAddr` 可直接传入；局�
 
 ```toml
 [dependencies]
-kcp-ovo = "0.11.0"
+kcp-ovo = "0.12.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -403,13 +408,13 @@ Rust 默认分配器。需要 mimalloc 等分配器的应用应自行添加依�
 
 ```toml
 # 默认配置（包含Stream API）
-kcp-ovo = "0.11.0"
+kcp-ovo = "0.12.0"
 
 # 仅使用底层API
-kcp-ovo = { version = "0.11.0", default-features = false }
+kcp-ovo = { version = "0.12.0", default-features = false }
 
 # 显式启用Stream API
-kcp-ovo = { version = "0.11.0", features = ["stream"] }
+kcp-ovo = { version = "0.12.0", features = ["stream"] }
 ```
 
 ## 🧪 测试
