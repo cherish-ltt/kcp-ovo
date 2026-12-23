@@ -185,10 +185,10 @@ async fn conv_binding_is_sticky_after_first_packet() {
 #[tokio::test]
 async fn conv_binds_on_control_frame_first() {
     let mut kcp = kcp_ovo::core::kcp::Kcp::new(0, KcpConfig::stream_mode()).unwrap();
-    let mut wins = vec![0u8; 28];
-    wins[0..4].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+    let mut wins = vec![0u8; 24];
+    wins[0..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
     wins[4] = KcpCmd::Wins as u8;
-    wins[6..8].copy_from_slice(&64u16.to_be_bytes());
+    wins[6..8].copy_from_slice(&64u16.to_le_bytes());
     kcp.input(&wins).unwrap();
     assert_eq!(kcp.conv, 0x1234_5678, "控制帧同样应触发 conv 绑定");
 
@@ -244,15 +244,15 @@ fn truncated_input_returns_error() {
     let mut kcp = kcp_ovo::core::kcp::Kcp::new(1, KcpConfig::stream_mode()).unwrap();
     assert!(kcp.input(&[]).is_err());
     assert!(kcp.input(&[0u8; 10]).is_err());
-    assert!(kcp.input(&[0u8; 27]).is_err());
+    assert!(kcp.input(&[0u8; 23]).is_err());
 }
 
 /// 非法命令字返回错误而不是被当成数据
 #[test]
 fn unknown_command_rejected() {
     let mut kcp = kcp_ovo::core::kcp::Kcp::new(1, KcpConfig::stream_mode()).unwrap();
-    let mut raw = vec![0u8; 28];
-    raw[0..4].copy_from_slice(&1u32.to_be_bytes());
+    let mut raw = vec![0u8; 24];
+    raw[0..4].copy_from_slice(&1u32.to_le_bytes());
     raw[4] = 99; // 非法 cmd
     assert!(kcp.input(&raw).is_err());
 }
@@ -261,10 +261,10 @@ fn unknown_command_rejected() {
 #[test]
 fn payload_shorter_than_declared_rejected() {
     let mut kcp = kcp_ovo::core::kcp::Kcp::new(1, KcpConfig::stream_mode()).unwrap();
-    let mut raw = vec![0u8; 28 + 4];
-    raw[0..4].copy_from_slice(&1u32.to_be_bytes());
+    let mut raw = vec![0u8; 24 + 4];
+    raw[0..4].copy_from_slice(&1u32.to_le_bytes());
     raw[4] = 81;
-    raw[24..28].copy_from_slice(&100u32.to_be_bytes()); // 声明 100 字节，实际只有 4
+    raw[20..24].copy_from_slice(&100u32.to_le_bytes()); // 声明 100 字节，实际只有 4
     assert!(kcp.input(&raw).is_err());
 }
 
@@ -282,32 +282,32 @@ async fn zero_receive_window_blocks_queue_growth() {
 }
 
 fn make_data_packet(conv: u32, sn: u32, payload: &[u8]) -> Vec<u8> {
-    let mut raw = vec![0u8; 28 + payload.len()];
-    raw[0..4].copy_from_slice(&conv.to_be_bytes());
+    let mut raw = vec![0u8; 24 + payload.len()];
+    raw[0..4].copy_from_slice(&conv.to_le_bytes());
     raw[4] = KcpCmd::Push as u8;
     raw[5] = 0;
-    raw[6..8].copy_from_slice(&1024u16.to_be_bytes());
-    raw[8..16].copy_from_slice(&0u64.to_be_bytes());
-    raw[16..20].copy_from_slice(&sn.to_be_bytes());
-    raw[20..24].copy_from_slice(&0u32.to_be_bytes());
-    raw[24..28].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-    raw[28..].copy_from_slice(payload);
+    raw[6..8].copy_from_slice(&1024u16.to_le_bytes());
+    raw[8..12].copy_from_slice(&0u32.to_le_bytes());
+    raw[12..16].copy_from_slice(&sn.to_le_bytes());
+    raw[16..20].copy_from_slice(&0u32.to_le_bytes());
+    raw[20..24].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    raw[24..].copy_from_slice(payload);
     raw
 }
 
 fn wask_packet(conv: u32) -> Vec<u8> {
-    let mut raw = vec![0u8; 28];
-    raw[0..4].copy_from_slice(&conv.to_be_bytes());
+    let mut raw = vec![0u8; 24];
+    raw[0..4].copy_from_slice(&conv.to_le_bytes());
     raw[4] = KcpCmd::Wask as u8;
-    raw[6..8].copy_from_slice(&1024u16.to_be_bytes());
+    raw[6..8].copy_from_slice(&1024u16.to_le_bytes());
     raw
 }
 
 fn window_update(wnd: u16) -> Vec<u8> {
-    let mut raw = vec![0u8; 28];
-    raw[0..4].copy_from_slice(&0u32.to_be_bytes());
+    let mut raw = vec![0u8; 24];
+    raw[0..4].copy_from_slice(&0u32.to_le_bytes());
     raw[4] = KcpCmd::Wins as u8;
-    raw[6..8].copy_from_slice(&wnd.to_be_bytes());
+    raw[6..8].copy_from_slice(&wnd.to_le_bytes());
     raw
 }
 

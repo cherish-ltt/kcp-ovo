@@ -44,7 +44,7 @@ proptest! {
         cmd in 81u8..=84,
         frg in any::<u8>(),
         wnd in any::<u16>(),
-        ts in any::<u64>(),
+        ts in any::<u32>(),
         sn in any::<u32>(),
         una in any::<u32>(),
         declared_len in any::<u32>(),
@@ -59,7 +59,7 @@ proptest! {
             &payload,
         );
         let mut packet = packet;
-        packet[24..28].copy_from_slice(&declared_len.to_be_bytes());
+        packet[20..24].copy_from_slice(&declared_len.to_le_bytes());
         let _ = kcp.input(&packet);
 
         let _ = KcpCmd::try_from(cmd).expect("cmd range is valid");

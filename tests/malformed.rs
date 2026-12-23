@@ -75,7 +75,7 @@ async fn mismatched_payload_lengths_leave_connection_unchanged() {
         for declared in [0u32, 1, 3] {
             let mut sink = Sink::new(cfg.clone());
             let mut packet = push_packet(1, 0, b"AB");
-            packet[24..28].copy_from_slice(&declared.to_be_bytes());
+            packet[20..24].copy_from_slice(&declared.to_le_bytes());
             assert!(sink.kcp.borrow_mut().input(&packet).is_err());
             assert_eq!(sink.kcp.borrow().rcv_nxt, 0);
             assert!(!sink.kcp.borrow().peer_seen);
@@ -98,7 +98,7 @@ async fn mismatched_payload_lengths_leave_connection_unchanged() {
 async fn random_bytes_never_panic() {
     let mut rng = Rng::new(0xBAD0_0001);
     let mut sink = Sink::new(KcpConfig::fast_mode());
-    for len in [0usize, 1, 4, 27, 28, 29, 64, 512, 1400, 4096] {
+    for len in [0usize, 1, 4, 23, 24, 25, 64, 512, 1400, 4096] {
         for _ in 0..40 {
             let junk = rng.bytes(len);
             // 允许返回错误，但不得 panic
@@ -115,7 +115,7 @@ async fn random_bytes_never_panic() {
 #[test]
 fn truncated_header_reports_kind() {
     let sink = Sink::new(KcpConfig::default());
-    let err = sink.kcp.borrow_mut().input(&[0u8; 27]).unwrap_err();
+    let err = sink.kcp.borrow_mut().input(&[0u8; 23]).unwrap_err();
     assert_eq!(err.kind(), KcpErrorKind::IncompleteData);
 }
 
@@ -125,7 +125,7 @@ fn declared_length_beyond_payload_rejected() {
     let sink = Sink::new(KcpConfig::default());
     let mut pkt = push_packet(1, 0, b"0123456789");
     // 把 len 改成 100，实际只有 10 字节
-    pkt[24..28].copy_from_slice(&100u32.to_be_bytes());
+    pkt[20..24].copy_from_slice(&100u32.to_le_bytes());
     let err = sink.kcp.borrow_mut().input(&pkt).unwrap_err();
     assert_eq!(err.kind(), KcpErrorKind::IncompleteData);
     assert!(sink.kcp.borrow_mut().recv().is_err());
@@ -310,9 +310,9 @@ async fn malformed_ack_cannot_discard_pending_messages() {
             b"",
         );
         match malformed {
-            0 => ack.truncate(27),
+            0 => ack.truncate(23),
             1 => ack[4] = 255,
-            2 => ack[24..28].copy_from_slice(&1u32.to_be_bytes()),
+            2 => ack[20..24].copy_from_slice(&1u32.to_le_bytes()),
             _ => ack.push(0),
         }
         assert!(sim.a.borrow_mut().input(&ack).is_err(), "case={malformed}");

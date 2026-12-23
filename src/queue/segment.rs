@@ -58,8 +58,8 @@ mod tests {
 
     fn make_packet(data_len: usize, payload: &[u8]) -> KcpPacket {
         let raw: Vec<u8> = [
-            vec![0, 0, 0, 1, 81, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            (data_len as u32).to_be_bytes().to_vec(),
+            vec![1, 0, 0, 0, 81, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            (data_len as u32).to_le_bytes().to_vec(),
             payload.to_vec(),
         ]
         .concat();
@@ -69,7 +69,7 @@ mod tests {
     #[test]
     fn test_segment_new() {
         let seg = Segment::new(make_packet(0, &[]));
-        assert_eq!(seg.size(), 28);
+        assert_eq!(seg.size(), 24);
         assert!(seg.is_empty());
         assert_eq!(seg.get_conv(), 1);
         assert_eq!(seg.get_cmd(), KcpCmd::Push);
@@ -83,7 +83,7 @@ mod tests {
             &payload,
         )
         .unwrap();
-        assert_eq!(seg.size(), 35);
+        assert_eq!(seg.size(), 31);
         assert_eq!(seg.get_data().to_vec(), payload);
     }
 }

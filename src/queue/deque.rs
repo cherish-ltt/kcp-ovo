@@ -95,9 +95,9 @@ mod tests {
     use crate::helper::KcpPacket;
 
     fn seg(payload: &[u8]) -> Segment {
-        let mut raw = vec![0, 0, 0, 1, 81, 0, 0, 1];
-        raw.extend_from_slice(&[0; 16]);
-        raw.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        let mut raw = vec![1, 0, 0, 0, 81, 0, 1, 0];
+        raw.extend_from_slice(&[0; 12]);
+        raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         raw.extend_from_slice(payload);
         Segment::new(KcpPacket::from_bytes(&mut raw.as_slice()).unwrap())
     }

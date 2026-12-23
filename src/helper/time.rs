@@ -1,12 +1,15 @@
 //! 时间工具模块
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
-/// 获取当前时间戳（毫秒）
+static EPOCH: OnceLock<Instant> = OnceLock::new();
+
+/// 获取进程内单调递增毫秒时间戳（非绝对日历时间，不受系统校时回拨影响）
 #[inline]
 pub fn current_millis() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 static CONV_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -15,7 +18,8 @@ static CONV_COUNTER: AtomicU32 = AtomicU32::new(0);
 #[inline]
 pub fn generate_conv() -> u32 {
     let ts = current_millis() as u32;
-    ts.wrapping_add(CONV_COUNTER.fetch_add(1, Ordering::Relaxed))
+    let id = ts.wrapping_add(CONV_COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_add(1));
+    if id == 0 { 1 } else { id }
 }
 
 #[cfg(test)]

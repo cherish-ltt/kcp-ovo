@@ -238,7 +238,7 @@ pub struct RawHeader {
     pub cmd: u8,
     pub frg: u8,
     pub wnd: u16,
-    pub ts: u64,
+    pub ts: u32,
     pub sn: u32,
     pub una: u32,
 }
@@ -249,17 +249,17 @@ impl RawHeader {
     }
 }
 
-/// 按给定包头拼出一个完整报文
+/// 按给定包头拼出一个完整报文（24 字节小端序，与原版 C KCP 一致）
 pub fn raw_packet(header: RawHeader, payload: &[u8]) -> Vec<u8> {
     let mut raw = Vec::with_capacity(IKCP_OVERHEAD + payload.len());
-    raw.extend_from_slice(&header.conv.to_be_bytes());
+    raw.extend_from_slice(&header.conv.to_le_bytes());
     raw.push(header.cmd);
     raw.push(header.frg);
-    raw.extend_from_slice(&header.wnd.to_be_bytes());
-    raw.extend_from_slice(&header.ts.to_be_bytes());
-    raw.extend_from_slice(&header.sn.to_be_bytes());
-    raw.extend_from_slice(&header.una.to_be_bytes());
-    raw.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    raw.extend_from_slice(&header.wnd.to_le_bytes());
+    raw.extend_from_slice(&header.ts.to_le_bytes());
+    raw.extend_from_slice(&header.sn.to_le_bytes());
+    raw.extend_from_slice(&header.una.to_le_bytes());
+    raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     raw.extend_from_slice(payload);
     raw
 }

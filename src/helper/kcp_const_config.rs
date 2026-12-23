@@ -7,7 +7,7 @@ pub const IKCP_CMD_WINS: u32 = 84;
 pub const IKCP_ASK_SEND: u32 = 1;
 pub const IKCP_ASK_TELL: u32 = 2;
 
-pub const IKCP_OVERHEAD: usize = 28;
+pub const IKCP_OVERHEAD: usize = 24;
 pub const IKCP_DEADLINK: u32 = 20;
 pub const IKCP_THRESH_INIT: u32 = 2;
 /// 慢启动阈值初值，须大于 `IKCP_THRESH_INIT` 以避免跳过慢启动。

@@ -167,7 +167,7 @@ async fn many_small_messages_keep_boundaries() {
 async fn degenerate_configs_rejected() {
     let bad: Vec<(&str, KcpConfig)> = vec![
         ("mtu 过小", KcpConfig { mtu: 20, ..KcpConfig::fast_mode() }),
-        ("mtu 恰为包头", KcpConfig { mtu: 28, ..KcpConfig::fast_mode() }),
+        ("mtu 恰为包头", KcpConfig { mtu: 24, ..KcpConfig::fast_mode() }),
         ("snd_wnd 为 0", KcpConfig { snd_wnd: 0, ..KcpConfig::fast_mode() }),
         ("rcv_wnd 为 0", KcpConfig { rcv_wnd: 0, ..KcpConfig::fast_mode() }),
     ];
@@ -176,15 +176,15 @@ async fn degenerate_configs_rejected() {
     }
 }
 
-/// 最小可用配置（mtu=29）能完成一次真实传输
+/// 最小可用配置（mtu=25）能完成一次真实传输
 #[tokio::test]
 async fn minimum_config_transfers() {
-    let cfg = KcpConfig { mtu: 29, snd_wnd: 8, rcv_wnd: 16, ..KcpConfig::stream_mode() };
+    let cfg = KcpConfig { mtu: 25, snd_wnd: 8, rcv_wnd: 16, ..KcpConfig::stream_mode() };
     let mut sim = Sim::new(cfg, Net::default(), 0x5_0005);
     let payload = vec![0x7Eu8; 200];
     sim.a.borrow_mut().send(&payload).unwrap();
     let mut rdv = Rendezvous::new(&mut sim, payload.len(), 0);
-    assert!(rdv.run(80_000).await, "mtu=29 的最小配置无法传输");
+    assert!(rdv.run(80_000).await, "mtu=25 的最小配置无法传输");
     assert_same(rdv.received_a_to_b(), &payload);
 }
 

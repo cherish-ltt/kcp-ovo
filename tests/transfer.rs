@@ -12,7 +12,7 @@ use kcp_ovo::helper::KcpCmd;
 
 #[tokio::test]
 async fn maximum_message_survives_loss_and_blackout() {
-    for mtu in [29, 128, 1400] {
+    for mtu in [25, 128, 1400] {
         let config = KcpConfig { mtu, ..KcpConfig::fast_mode_with_wnd(255, 255) };
         let net = Net::loss(0.05)
             .with_delay(5)
@@ -20,7 +20,7 @@ async fn maximum_message_survives_loss_and_blackout() {
             .with_reorder(0.2, 0.1)
             .with_blackout(30, 300);
         let mut sim = Sim::new(config, net, 0x2550 + u64::from(mtu));
-        let payload = Rng::new(0x2550).bytes((mtu as usize - 28) * 255);
+        let payload = Rng::new(0x2550).bytes((mtu as usize - 24) * 255);
         let expected = vec![payload, b"after maximum message".to_vec()];
         for message in &expected {
             assert_eq!(sim.a.borrow_mut().send(message).unwrap(), message.len());
@@ -38,14 +38,14 @@ async fn maximum_message_survives_loss_and_blackout() {
 
 #[tokio::test]
 async fn rejected_send_preserves_pending_and_subsequent_messages() {
-    for mtu in [29, 128, 1400] {
+    for mtu in [25, 128, 1400] {
         let config = KcpConfig { mtu, ..KcpConfig::fast_mode_with_wnd(32, 64) };
         let mut sim = Sim::new(config, Net::loss(0.1).with_delay(5), 0x2560 + u64::from(mtu));
         let expected = vec![b"before rejection".to_vec(), b"after rejection".to_vec()];
         sim.a.borrow_mut().send(&expected[0]).unwrap();
         sim.tick().await.unwrap();
         let pending = sim.a.borrow().waitsnd();
-        let oversized = vec![0xFF; (mtu as usize - 28) * 255 + 1];
+        let oversized = vec![0xFF; (mtu as usize - 24) * 255 + 1];
         for _ in 0..3 {
             let error = sim.a.borrow_mut().send(&oversized).unwrap_err();
             assert_eq!(error.kind(), KcpErrorKind::InvalidConfig);
@@ -63,9 +63,10 @@ async fn rejected_send_preserves_pending_and_subsequent_messages() {
 #[tokio::test]
 async fn repeated_peek_and_incomplete_recv_preserve_message_boundaries() {
     let config = KcpConfig { mtu: 128, ..KcpConfig::fast_mode() };
+    let mss = (config.mtu as usize) - kcp_ovo::helper::IKCP_OVERHEAD;
     let mut sender = Sink::new(config.clone());
     let receiver = Sink::new(config);
-    let first = Rng::new(0x2570).bytes(203);
+    let first = Rng::new(0x2570).bytes(mss * 2 + 3);
     let second = b"next message";
     sender.kcp.borrow_mut().input(&control_packet(1, KcpCmd::Wins, 128)).unwrap();
     sender.kcp.borrow_mut().send(&first).unwrap();

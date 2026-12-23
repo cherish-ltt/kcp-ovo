@@ -118,28 +118,41 @@ fn invalid_command_rejected() {
 
 // ===== 数据包编解码 =====
 
-/// 头部编码后能原样解析回来
+/// 头部编码后能原样解析回来，且与原版 C KCP 的 24 字节小端序逐字节一致
 #[test]
 fn header_roundtrip() {
     let header =
-        KcpPacketHeader::new(0xDEAD_BEEF, KcpCmd::Ack, 3, 256, 1_700_000_000_000, 42, 40, 128);
+        KcpPacketHeader::new(0xDEAD_BEEF, KcpCmd::Ack, 3, 0x0102, 0x1122_3344, 42, 40, 128);
     let encoded = header.to_bytes().unwrap();
-    assert_eq!(encoded.len(), 28);
+    assert_eq!(encoded.len(), 24);
+    assert_eq!(
+        encoded,
+        [
+            0xEF, 0xBE, 0xAD, 0xDE, // conv (le)
+            82,   // cmd = Ack
+            3,    // frg
+            0x02, 0x01, // wnd (le)
+            0x44, 0x33, 0x22, 0x11, // ts (u32 le)
+            42, 0, 0, 0, // sn (le)
+            40, 0, 0, 0, // una (le)
+            128, 0, 0, 0, // len (le)
+        ]
+    );
     let mut buf = encoded.as_slice();
     let (parsed, rest) = KcpPacketHeader::from_bytes(&mut buf).unwrap();
     assert_eq!(parsed, header);
     assert!(rest.is_empty());
 }
 
-/// ts 字段是 u64，超过 u32 范围的值必须保留
+/// 32 位时间戳跨 u32::MAX 回绕时仍可正确往返编码和计算相对差值
 #[test]
-fn header_timestamp_beyond_u32() {
-    let big = u32::MAX as u64 + 12345;
-    let header = KcpPacketHeader::new(1, KcpCmd::Push, 0, 1, big, 0, 0, 0);
+fn header_timestamp_u32_wraparound() {
+    let ts = u32::MAX - 10;
+    let header = KcpPacketHeader::new(1, KcpCmd::Push, 0, 1, ts, 0, 0, 0);
     let encoded = header.to_bytes().unwrap();
     let mut buf = encoded.as_slice();
     let (parsed, _) = KcpPacketHeader::from_bytes(&mut buf).unwrap();
-    assert_eq!(parsed.ts, big, "时间戳必须按 u64 保留");
+    assert_eq!(parsed.ts, ts);
 }
 
 /// 完整包解析应同时带回头部与负载
@@ -178,7 +191,7 @@ fn packet_parsing_owns_payload_and_preserves_remaining_input() {
     let (parsed, rest) = KcpPacketHeader::from_bytes(&mut input).unwrap();
     assert_eq!(parsed, header);
     assert_eq!(input, b"dataextra");
-    assert_eq!(rest.as_ptr(), encoded[28..].as_ptr());
+    assert_eq!(rest.as_ptr(), encoded[24..].as_ptr());
     let packet = KcpPacket::from_bytes(&mut encoded.as_slice()).unwrap();
     assert_eq!(&packet.data[..], b"data");
     assert_ne!(packet.data.as_ptr(), input.as_ptr());
@@ -212,7 +225,7 @@ fn short_packet_payload_preserves_header_advancement() {
         KcpPacket::from_bytes(&mut input).unwrap_err(),
         KcpError::IncompleteData(IncompleteDataType::Payload)
     );
-    assert_eq!(input, &encoded[28..]);
+    assert_eq!(input, &encoded[24..]);
 }
 
 #[test]
@@ -283,7 +296,7 @@ fn kcp_is_send_and_sync() {
 /// 不足一个头部长度就解析必须报错
 #[test]
 fn packet_truncated_header_errors() {
-    for len in [0usize, 1, 27] {
+    for len in [0usize, 1, 23] {
         let data = vec![0u8; len];
         let mut buf = data.as_slice();
         let err = KcpPacketHeader::from_bytes(&mut buf).unwrap_err();
@@ -354,7 +367,7 @@ fn segment_defaults_and_size() {
     assert_eq!(seg.rto, 0);
     assert_eq!(seg.resendts, 0);
     let len = seg.kcp_packet.data.len();
-    assert_eq!(seg.size(), 28 + len);
+    assert_eq!(seg.size(), 24 + len);
     assert_eq!(seg.get_conv(), 1);
     assert_eq!(seg.get_cmd(), KcpCmd::Push);
 }
@@ -372,7 +385,7 @@ fn mss_independent_of_mode() {
     let a = Kcp::new(1, KcpConfig::stream_mode()).unwrap();
     let b = Kcp::new(1, KcpConfig::fast_mode()).unwrap();
     assert_eq!(a.mss, b.mss);
-    assert_eq!(a.mss, a.mtu - 28);
+    assert_eq!(a.mss, a.mtu - 24);
 }
 
 /// 自定义 mtu 会同步影响 mss
@@ -380,7 +393,7 @@ fn mss_independent_of_mode() {
 fn custom_mtu_reflected_in_mss() {
     let kcp = Kcp::new(1, KcpConfig { mtu: 1200, ..KcpConfig::default() }).unwrap();
     assert_eq!(kcp.mtu, 1200);
-    assert_eq!(kcp.mss, 1172);
+    assert_eq!(kcp.mss, 1176);
 }
 
 /// normal_mode 应等价于 Default

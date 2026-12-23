@@ -3,7 +3,7 @@
 /// KCP配置选项
 #[derive(Debug, Clone)]
 pub struct KcpConfig {
-    /// 最大传输单元（字节，包含 28 字节 KCP 头；高层 UDP API 要求 29..=65507）
+    /// 最大传输单元（字节，包含 24 字节 KCP 头；高层 UDP API 要求 25..=65507）
     pub mtu: u32,
     /// 内部更新间隔（毫秒）
     pub interval: u64,

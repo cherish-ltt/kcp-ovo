@@ -107,7 +107,7 @@ async fn listener_limits_and_reclaims_sessions() {
         match i % 3 {
             0 => data.truncate(1),
             1 => data[4] = 255,
-            _ => data[27] = 2,
+            _ => data[20] = 2,
         }
         peer.send_to(&data, addr).await.unwrap();
         invalid_peers.push(peer);
@@ -133,7 +133,7 @@ async fn listener_limits_and_reclaims_sessions() {
 async fn oversized_messages_are_rejected_before_enqueue() {
     let mut listener = KcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut stream = KcpStream::connect(listener.local_addr()).await.unwrap();
-    let max = 1372 * 255;
+    let max = (1400 - kcp_ovo::helper::IKCP_OVERHEAD) * 255;
     let oversized = vec![42; max + 1];
     assert_eq!(stream.send(&oversized).await.unwrap_err().kind(), KcpErrorKind::InvalidConfig);
     assert_eq!(stream.try_send(&oversized).unwrap_err().kind(), KcpErrorKind::InvalidConfig);
@@ -228,9 +228,9 @@ async fn wait_ack(socket: &tokio::net::UdpSocket, sn: u32) {
     timeout(Duration::from_secs(3), async {
         loop {
             let (size, _) = socket.recv_from(&mut buf).await.unwrap();
-            if size >= 28
+            if size >= 24
                 && buf[4] == u8::from(kcp_ovo::KcpCmd::Ack)
-                && u32::from_be_bytes(buf[16..20].try_into().unwrap()) == sn
+                && u32::from_le_bytes(buf[12..16].try_into().unwrap()) == sn
             {
                 break;
             }
@@ -260,7 +260,7 @@ async fn client_delivers_all_messages_released_by_gap() {
     let mut buf = [0u8; 1500];
     let (_, addr) =
         timeout(Duration::from_secs(3), peer.recv_from(&mut buf)).await.unwrap().unwrap();
-    let conv = u32::from_be_bytes(buf[..4].try_into().unwrap());
+    let conv = u32::from_le_bytes(buf[..4].try_into().unwrap());
     peer.send_to(&common::stress::push_packet(conv, 1, b"b"), addr).await.unwrap();
     wait_ack(&peer, 1).await;
     peer.send_to(&common::stress::push_packet(conv, 0, b"a"), addr).await.unwrap();
@@ -290,7 +290,7 @@ async fn client_backpressure_keeps_protocol_progress_and_drains_messages() {
     let mut buf = [0u8; 1500];
     let (_, addr) =
         timeout(Duration::from_secs(3), peer.recv_from(&mut buf)).await.unwrap().unwrap();
-    let conv = u32::from_be_bytes(buf[..4].try_into().unwrap());
+    let conv = u32::from_le_bytes(buf[..4].try_into().unwrap());
     for sn in 0..65 {
         peer.send_to(&common::stress::push_packet(conv, sn, &[sn as u8]), addr).await.unwrap();
         wait_ack(&peer, sn).await;
@@ -301,8 +301,8 @@ async fn client_backpressure_keeps_protocol_progress_and_drains_messages() {
     timeout(Duration::from_secs(3), async {
         loop {
             let (size, _) = peer.recv_from(&mut buf).await.unwrap();
-            if size >= 28 && buf[4] == u8::from(kcp_ovo::KcpCmd::Push) {
-                assert_eq!(&buf[28..size], b"request");
+            if size >= 24 && buf[4] == u8::from(kcp_ovo::KcpCmd::Push) {
+                assert_eq!(&buf[24..size], b"request");
                 break;
             }
         }
@@ -330,8 +330,8 @@ async fn listener_backpressure_keeps_protocol_progress_and_drains_messages() {
     timeout(Duration::from_secs(3), async {
         loop {
             let (size, _) = peer.recv_from(&mut buf).await.unwrap();
-            if size >= 28 && buf[4] == u8::from(kcp_ovo::KcpCmd::Push) {
-                assert_eq!(&buf[28..size], b"reply");
+            if size >= 24 && buf[4] == u8::from(kcp_ovo::KcpCmd::Push) {
+                assert_eq!(&buf[24..size], b"reply");
                 break;
             }
         }
@@ -674,8 +674,8 @@ async fn shared_receive_backlog_preserves_other_session_progress() {
         loop {
             let (size, source) = active.recv_from(&mut packet).await.unwrap();
             assert_eq!(source, listener.local_addr());
-            if size >= 28 && packet[4] == u8::from(kcp_ovo::KcpCmd::Push) {
-                assert_eq!(&packet[28..size], b"reply-before-drain");
+            if size >= 24 && packet[4] == u8::from(kcp_ovo::KcpCmd::Push) {
+                assert_eq!(&packet[24..size], b"reply-before-drain");
                 break;
             }
         }

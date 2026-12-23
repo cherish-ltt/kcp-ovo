@@ -5,14 +5,14 @@ use crate::{
     helper::{IKCP_OVERHEAD, KcpCmd},
 };
 
-/// KCP数据包头（28字节）
+/// KCP数据包头（24字节，小端序，与原版 C KCP 线格式完全兼容）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KcpPacketHeader {
     pub conv: u32,
     pub cmd: KcpCmd,
     pub frg: u8,
     pub wnd: u16,
-    pub ts: u64,
+    pub ts: u32,
     pub sn: u32,
     pub una: u32,
     pub len: u32,
@@ -25,7 +25,7 @@ impl KcpPacketHeader {
         cmd: KcpCmd,
         frg: u8,
         wnd: u16,
-        ts: u64,
+        ts: u32,
         sn: u32,
         una: u32,
         len: u32,
@@ -48,28 +48,28 @@ impl KcpPacketHeader {
             .try_into()
             .unwrap();
         Ok(Self {
-            conv: u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+            conv: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
             cmd: KcpCmd::try_from(b[4])?,
             frg: b[5],
-            wnd: u16::from_be_bytes([b[6], b[7]]),
-            ts: u64::from_be_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
-            sn: u32::from_be_bytes([b[16], b[17], b[18], b[19]]),
-            una: u32::from_be_bytes([b[20], b[21], b[22], b[23]]),
-            len: u32::from_be_bytes([b[24], b[25], b[26], b[27]]),
+            wnd: u16::from_le_bytes([b[6], b[7]]),
+            ts: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            sn: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+            una: u32::from_le_bytes([b[16], b[17], b[18], b[19]]),
+            len: u32::from_le_bytes([b[20], b[21], b[22], b[23]]),
         })
     }
 
     #[inline]
     pub(crate) fn encode_array(&self) -> [u8; IKCP_OVERHEAD] {
         let mut out = [0u8; IKCP_OVERHEAD];
-        out[0..4].copy_from_slice(&self.conv.to_be_bytes());
+        out[0..4].copy_from_slice(&self.conv.to_le_bytes());
         out[4] = self.cmd.into();
         out[5] = self.frg;
-        out[6..8].copy_from_slice(&self.wnd.to_be_bytes());
-        out[8..16].copy_from_slice(&self.ts.to_be_bytes());
-        out[16..20].copy_from_slice(&self.sn.to_be_bytes());
-        out[20..24].copy_from_slice(&self.una.to_be_bytes());
-        out[24..28].copy_from_slice(&self.len.to_be_bytes());
+        out[6..8].copy_from_slice(&self.wnd.to_le_bytes());
+        out[8..12].copy_from_slice(&self.ts.to_le_bytes());
+        out[12..16].copy_from_slice(&self.sn.to_le_bytes());
+        out[16..20].copy_from_slice(&self.una.to_le_bytes());
+        out[20..24].copy_from_slice(&self.len.to_le_bytes());
         out
     }
 
@@ -146,7 +146,7 @@ impl PacketBuilder {
         self.header.cmd = cmd.into();
         self
     }
-    builder_setters!(window: wnd = u16, timestamp: ts = u64, sequence: sn = u32, unacknowledged: una = u32);
+    builder_setters!(window: wnd = u16, timestamp: ts = u32, sequence: sn = u32, unacknowledged: una = u32);
     pub fn data(mut self, data: Vec<u8>) -> Self {
         self.header.len = data.len() as u32;
         self.data = data;

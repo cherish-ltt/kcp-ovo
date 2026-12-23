@@ -528,7 +528,7 @@ impl Solo {
 
 /// 解析一个数据包的命令字，用于断言控制帧种类
 pub fn parse_cmd(packet: &[u8]) -> Option<kcp_ovo::KcpCmd> {
-    if packet.len() < 28 {
+    if packet.len() < kcp_ovo::helper::IKCP_OVERHEAD {
         return None;
     }
     kcp_ovo::KcpCmd::try_from(packet[4]).ok()

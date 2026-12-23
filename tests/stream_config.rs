@@ -32,7 +32,7 @@ fn transport() -> StreamConfig {
 async fn invalid_protocol_configs_fail_before_address_resolution() {
     let invalid = [
         KcpConfig { mtu: 0, ..KcpConfig::fast_mode() },
-        KcpConfig { mtu: 28, ..KcpConfig::fast_mode() },
+        KcpConfig { mtu: 24, ..KcpConfig::fast_mode() },
         KcpConfig { mtu: 65_508, ..KcpConfig::fast_mode() },
         KcpConfig { mtu: u32::MAX, ..KcpConfig::fast_mode() },
         KcpConfig { snd_wnd: 0, ..KcpConfig::fast_mode() },
@@ -57,7 +57,7 @@ async fn invalid_protocol_configs_fail_before_address_resolution() {
             "listener accepted {config:?}"
         );
     }
-    for mtu in [29, 65_507] {
+    for mtu in [25, 65_507] {
         let config = KcpConfig { mtu, ..KcpConfig::fast_mode_with_wnd(1, 1) };
         let listener =
             KcpListener::bind_with_kcp_config("127.0.0.1:0", transport(), config.clone())
@@ -178,7 +178,7 @@ async fn legacy_defaults_and_custom_windows_are_visible_on_wire() {
 
 #[tokio::test]
 async fn maximum_message_and_rejected_send_preserve_order() {
-    for mtu in [29, 128, 1400, 1500] {
+    for mtu in [25, 128, 1400, 1500] {
         let config = KcpConfig { mtu, ..KcpConfig::fast_mode_with_wnd(255, 255) };
         let mut listener =
             KcpListener::bind_with_kcp_config("127.0.0.1:0", transport(), config.clone())

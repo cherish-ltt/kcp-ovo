@@ -110,7 +110,7 @@ async fn unknown_peer_admits_only_one_probe_segment() {
 /// 退化配置必须被构造期拒绝，而不是在运行期 panic 或永久不可用
 #[test]
 fn degenerate_configs_are_rejected() {
-    for mtu in [0u32, 1, 27, 28] {
+    for mtu in [0u32, 1, 23, 24] {
         let result = Kcp::new(1, KcpConfig { mtu, ..KcpConfig::default() });
         assert!(
             matches!(result, Err(KcpError::InvalidConfig(_))),
@@ -130,7 +130,7 @@ fn degenerate_configs_are_rejected() {
 /// 允许的最小配置必须真的能用：mtu 刚好能装下 1 字节载荷
 #[tokio::test]
 async fn minimum_usable_config_transfers() {
-    let cfg = KcpConfig { mtu: 29, snd_wnd: 4, rcv_wnd: 4, ..KcpConfig::stream_mode() };
+    let cfg = KcpConfig { mtu: 25, snd_wnd: 4, rcv_wnd: 4, ..KcpConfig::stream_mode() };
     let mut sim = Sim::new(cfg, Net::default(), 0xAD02);
     assert_eq!(sim.a.borrow().mss, 1);
     let payload = b"hello, minimal mtu".to_vec();
@@ -177,7 +177,7 @@ async fn hostile_header_sweep_keeps_state_consistent() {
         ("sn 窗口边缘", push_packet(1, 7, b"edge")),
         ("frg 满值", raw_packet(RawHeader { frg: 255, ..RawHeader::push(1, 0) }, b"head")),
         ("wnd 满值", raw_packet(RawHeader { wnd: u16::MAX, ..RawHeader::push(1, 0) }, b"w")),
-        ("ts 满值", raw_packet(RawHeader { ts: u64::MAX, ..RawHeader::push(1, 0) }, b"t")),
+        ("ts 满值", raw_packet(RawHeader { ts: u32::MAX, ..RawHeader::push(1, 0) }, b"t")),
         ("len 超大", declared_len_packet(1, 0, u32::MAX, b"short")),
         ("WASK 洪水", control_packet(1, KcpCmd::Wask, 0)),
         ("WINS 零窗", control_packet(1, KcpCmd::Wins, 0)),
@@ -246,6 +246,6 @@ fn forged_ack(conv: u32, sn: u32, una: u32) -> Vec<u8> {
 /// 构造一个头部声明长度与真实载荷不符的 Push 包
 fn declared_len_packet(conv: u32, sn: u32, declared: u32, payload: &[u8]) -> Vec<u8> {
     let mut packet = raw_packet(RawHeader::push(conv, sn), payload);
-    packet[24..28].copy_from_slice(&declared.to_be_bytes());
+    packet[20..24].copy_from_slice(&declared.to_le_bytes());
     packet
 }

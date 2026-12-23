@@ -14,7 +14,7 @@ fn fresh_instance_state() {
     let kcp = kcp_ovo::core::kcp::Kcp::new(0x1234, KcpConfig::default()).unwrap();
     assert_eq!(kcp.conv, 0x1234);
     assert_eq!(kcp.mtu, 1400);
-    assert_eq!(kcp.mss, 1400 - 28);
+    assert_eq!(kcp.mss, 1400 - 24);
     assert_eq!(kcp.snd_una, 0);
     assert_eq!(kcp.snd_nxt, 0);
     assert_eq!(kcp.rcv_nxt, 0);
@@ -205,12 +205,12 @@ async fn reopening_window_resumes_transfer() {
 }
 
 fn make_packet(conv: u32, sn: u32, payload: &[u8]) -> Vec<u8> {
-    let mut raw = vec![0u8; 28 + payload.len()];
-    raw[0..4].copy_from_slice(&conv.to_be_bytes());
+    let mut raw = vec![0u8; 24 + payload.len()];
+    raw[0..4].copy_from_slice(&conv.to_le_bytes());
     raw[4] = 81;
-    raw[6..8].copy_from_slice(&1024u16.to_be_bytes());
-    raw[16..20].copy_from_slice(&sn.to_be_bytes());
-    raw[24..28].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-    raw[28..].copy_from_slice(payload);
+    raw[6..8].copy_from_slice(&1024u16.to_le_bytes());
+    raw[12..16].copy_from_slice(&sn.to_le_bytes());
+    raw[20..24].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    raw[24..].copy_from_slice(payload);
     raw
 }

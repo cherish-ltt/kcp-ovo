@@ -162,7 +162,7 @@ async fn output_error_mid_batch_recovers_data_and_acknowledgements() {
                 retry_packets
                     .iter()
                     .filter(|packet| common::parse_cmd(packet) == Some(failed_cmd))
-                    .map(|packet| u32::from_be_bytes(packet[16..20].try_into().unwrap())),
+                    .map(|packet| u32::from_le_bytes(packet[12..16].try_into().unwrap())),
             );
             let (sent, acks) = if failed_cmd == KcpCmd::Push {
                 (retry_packets, receiver.emitted())
@@ -417,7 +417,7 @@ async fn distinct_reordered_acks_trigger_fast_retransmit_before_rto() {
                 let retransmitted = sender.emitted();
                 assert_eq!(retransmitted.len(), 1);
                 assert_eq!(
-                    u32::from_be_bytes(retransmitted[0][16..20].try_into().unwrap()),
+                    u32::from_le_bytes(retransmitted[0][12..16].try_into().unwrap()),
                     start_sn
                 );
                 continue;
@@ -433,7 +433,7 @@ async fn distinct_reordered_acks_trigger_fast_retransmit_before_rto() {
             } else {
                 assert_eq!(retransmitted.len(), 1);
                 assert_eq!(
-                    u32::from_be_bytes(retransmitted[0][16..20].try_into().unwrap()),
+                    u32::from_le_bytes(retransmitted[0][12..16].try_into().unwrap()),
                     start_sn
                 );
                 assert_eq!(sender.kcp.borrow().waitsnd(), 4);
@@ -660,7 +660,7 @@ async fn window_advertisement_follows_queue() {
     sink.clear();
     sink.kcp.borrow_mut().input(&push_packet(1, 1, b"a")).unwrap();
     sink.update(40).await.unwrap();
-    let wnds: Vec<u16> = sink.emitted().iter().map(|p| u16::from_be_bytes([p[6], p[7]])).collect();
+    let wnds: Vec<u16> = sink.emitted().iter().map(|p| u16::from_le_bytes([p[6], p[7]])).collect();
     assert!(wnds.iter().all(|&w| w > 0), "空闲后通告窗口应大于 0，实际 {wnds:?}");
 }
 

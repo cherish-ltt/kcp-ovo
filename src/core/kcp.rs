@@ -233,7 +233,7 @@ pub struct Kcp {
     pub snd_una: u32,
     pub snd_nxt: u32,
     pub rcv_nxt: u32,
-    pub ts_recent: u64,
+    pub ts_recent: u32,
     pub ts_lastack: u64,
     pub ssthresh: u32,
     pub rx_rttval: i64,
@@ -457,8 +457,16 @@ impl Kcp {
         self.snd_queue.inner.reserve(count);
         let wnd = self.rcv_wnd.saturating_sub(self.nrcv_que as u16);
         let mut frg = if self.stream_mode { 0 } else { count as u8 };
-        let mut header =
-            KcpPacketHeader::new(self.conv, KcpCmd::Push, 0, wnd, self.current, 0, self.snd_una, 0);
+        let mut header = KcpPacketHeader::new(
+            self.conv,
+            KcpCmd::Push,
+            0,
+            wnd,
+            self.current as u32,
+            0,
+            self.snd_una,
+            0,
+        );
 
         for chunk in data.chunks(mss) {
             if !self.stream_mode {
@@ -644,8 +652,8 @@ impl Kcp {
                 self.incr = incr as u32;
             }
         }
-        if timediff_u64(self.current, header.ts) >= 10000
-            || timediff_u64(header.ts, self.ts_recent) >= 10000
+        if timediff_u32(self.current as u32, header.ts) >= 10000
+            || timediff_u32(header.ts, self.ts_recent) >= 10000
         {
             self.ts_recent = header.ts;
         }
@@ -705,7 +713,7 @@ impl Kcp {
         let sent = seg.xmit > 0;
         // Karn 算法：仅首传段参与 RTT 采样。
         if seg.xmit == 1 {
-            let rtt = timediff_u64(current, seg.kcp_packet.header.ts);
+            let rtt = timediff_u32(current as u32, seg.kcp_packet.header.ts) as i64;
             if rtt >= 0 {
                 let (srtt, rttval) = if self.rx_srtt == 0 {
                     (rtt, rtt / 2)
@@ -795,7 +803,7 @@ impl Kcp {
             cmd,
             0,
             self.rcv_wnd.saturating_sub(self.nrcv_que as u16),
-            self.current,
+            self.current as u32,
             sn,
             self.rcv_nxt,
             0,
@@ -824,7 +832,7 @@ impl Kcp {
             seg.kcp_packet.header.conv = self.conv;
             seg.kcp_packet.header.cmd = KcpCmd::Push;
             seg.kcp_packet.header.wnd = wnd;
-            seg.kcp_packet.header.ts = self.current;
+            seg.kcp_packet.header.ts = self.current as u32;
             seg.kcp_packet.header.una = self.rcv_nxt;
             seg.resendts = self.current;
             seg.rto = self.rx_rto;
@@ -845,7 +853,7 @@ impl Kcp {
                 let w = self.probe_wait.max(IKCP_PROBE_INIT);
                 (w + w / 2).min(IKCP_PROBE_LIMIT)
             };
-            self.ts_probe = self.current + self.probe_wait;
+            self.ts_probe = self.current.wrapping_add(self.probe_wait);
             self.probe |= IKCP_ASK_SEND;
         }
 
@@ -1068,7 +1076,7 @@ mod tests {
         let kcp = Kcp::new(0x11223344, KcpConfig::default()).unwrap();
         assert_eq!(kcp.conv, 0x11223344);
         assert_eq!(kcp.mtu, 1400);
-        assert_eq!(kcp.mss, 1372);
+        assert_eq!(kcp.mss, 1376);
     }
 
     #[test]
@@ -1454,7 +1462,7 @@ mod tests {
         let mut kcp = Kcp::new(1, KcpConfig::fast_mode()).unwrap();
         // snd_buf with 3 segments at different timestamps
         // xmit=1 表示已首发一次，只有这样的段才允许参与 RTT 采样
-        for (sn, ts) in [(0u32, 100u64), (1, 200), (2, 300)] {
+        for (sn, ts) in [(0u32, 100u32), (1, 200), (2, 300)] {
             let header = KcpPacketHeader::new(1, KcpCmd::Push, 0, 128, ts, sn, 0, 10);
             let mut seg = Segment::new_with_header_and_data(header, &[0u8; 10]).unwrap();
             seg.xmit = 1;
@@ -1587,7 +1595,7 @@ mod tests {
         kcp.acklist.push(99);
         // Also ensure probe is set and timing condition met
         kcp.probe |= IKCP_ASK_SEND;
-        kcp.ts_probe = now - 1000; // past due
+        kcp.ts_probe = now.wrapping_sub(1000); // past due
         kcp.probe_wait = 7000;
 
         // Second flush: need_wask 与 ACK 发送互不阻塞
@@ -1609,11 +1617,11 @@ mod tests {
         // Move a segment from snd_queue to snd_buf via flush
         kcp.send(&[1, 2, 3]).unwrap();
         // We need to run flush in async context for sends, but we can manually set up snd_buf instead
-        let header = KcpPacketHeader::new(1, KcpCmd::Push, 0, 100, now, 0, 0, 3);
+        let header = KcpPacketHeader::new(1, KcpCmd::Push, 0, 100, now as u32, 0, 0, 3);
         let mut seg = Segment::new_with_header_and_data(header, &[1, 2, 3]).unwrap();
         seg.xmit = 1;
         // Set timeout (resendts <= current)
-        seg.resendts = now - 100;
+        seg.resendts = now.wrapping_sub(100);
         seg.rto = 100;
         // Set fastack >= fastresend (fastresend=2 for fast_mode)
         seg.fastack = 5;

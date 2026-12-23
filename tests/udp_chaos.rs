@@ -97,16 +97,16 @@ async fn garbage_datagrams_do_not_break_listener() {
     // 混合各种长度的随机字节、截断头与伪造头部
     for i in 0..300u64 {
         let len = match i % 4 {
-            0 => 1 + (rng.next_u64() as usize % 27),
-            1 => 28,
-            2 => 28 + (rng.next_u64() as usize % 64),
+            0 => 1 + (rng.next_u64() as usize % 23),
+            1 => 24,
+            2 => 24 + (rng.next_u64() as usize % 64),
             _ => (rng.next_u64() as usize % 600) + 1,
         };
         let mut junk = rng.bytes(len);
-        if junk.len() >= 28 {
+        if junk.len() >= 24 {
             // 让部分垃圾报文伪装成合法命令字与伪造 conv
             junk[4] = 81 + (i % 4) as u8;
-            junk[0..4].copy_from_slice(&(i as u32).to_be_bytes());
+            junk[0..4].copy_from_slice(&(i as u32).to_le_bytes());
         }
         attacker.send_to(&junk, addr).await.unwrap();
     }
