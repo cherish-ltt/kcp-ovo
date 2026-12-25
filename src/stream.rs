@@ -199,7 +199,7 @@ fn drain_send_commands(
         match cmd {
             Ok(SendCommand::Data(data)) => {
                 consumed = true;
-                if let Err(e) = kcp.send(&data) {
+                if let Err(e) = kcp.send_owned(data) {
                     error!("send data err:{}", e);
                     return (true, consumed);
                 }
@@ -798,9 +798,8 @@ impl ListenerLoop {
                 };
                 if ready && let Some(s) = self.sessions.get_mut(&addr) {
                     s.last_active = batch_now;
-                    if let Err(e) = s.kcp.input(&buf[..size]) {
-                        error!("listener kcp input data err:{}", e);
-                    } else if !touched.contains(&addr) {
+                    s.kcp.input_validated(&buf[..size]);
+                    if !touched.contains(&addr) {
                         touched.push(addr);
                     }
                 }
