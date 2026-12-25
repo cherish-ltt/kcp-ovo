@@ -88,6 +88,9 @@ impl AckSet {
         } else if let Some(pos) = self.overflow.iter().position(|&x| x == sn) {
             self.overflow.swap_remove(pos);
             self.len -= 1;
+            if self.overflow.is_empty() && self.overflow.capacity() > 64 {
+                self.overflow.shrink_to(32);
+            }
         }
     }
 }
@@ -362,6 +365,7 @@ pub struct Kcp {
     first_unsent: usize,
     max_xmit: u32,
     max_fastack: u32,
+    idle_ticks: u8,
     pub fastresend: i32,
     pub fastlimit: i32,
     pub nocwnd: bool,
@@ -436,6 +440,7 @@ impl Kcp {
             first_unsent: 0,
             max_xmit: 0,
             max_fastack: 0,
+            idle_ticks: 0,
             fastresend: config.fastresend,
             fastlimit: IKCP_FASTACK_LIMIT,
             nocwnd: config.nocwnd,
@@ -517,7 +522,7 @@ impl Kcp {
         force: bool,
         scratch: &mut Vec<u8>,
         sender: &mut S,
-    ) -> KcpResult<()> {
+    ) -> KcpResult<bool> {
         if force {
             self.current = current;
             if !self.updated {
@@ -525,9 +530,10 @@ impl Kcp {
                 self.ts_flush = current.wrapping_add(self.interval);
             }
         } else if !self.should_flush_on_update(current) {
-            return Ok(());
+            return Ok(false);
         }
-        self.flush_with(sender, Some(scratch)).await
+        self.flush_with(sender, Some(scratch)).await?;
+        Ok(true)
     }
 
     #[inline]
@@ -1066,7 +1072,32 @@ impl Kcp {
         let mut batch = FlushBatch::new(buf, self.mtu as usize);
         let result = self.flush_segments_batched(sink, &mut batch).await;
         batch.buf.clear();
+        self.idle_ticks = 0;
         result
+    }
+
+    #[inline]
+    fn clear_acklist(&mut self) {
+        if self.ack_head > 0 {
+            self.acklist.clear();
+            self.ack_head = 0;
+        }
+    }
+
+    /// 空闲周期检查时统一按阶梯收缩已清空且超阈值的内部容器，避免突发间隙反复重分配。
+    #[cold]
+    #[inline(never)]
+    fn shrink_idle_buffers(&mut self) {
+        self.snd_queue.shrink_if_idle();
+        self.snd_buf.shrink_if_idle();
+        self.rcv_queue.shrink_if_idle();
+        self.rcv_buf.shrink_if_idle();
+        if self.acklist.is_empty() && self.acklist.capacity() > 64 {
+            self.acklist.shrink_to(32);
+        }
+        if self.acknowledged.overflow.is_empty() && self.acknowledged.overflow.capacity() > 64 {
+            self.acknowledged.overflow.shrink_to(32);
+        }
     }
 
     async fn flush_segments_batched<S: FrameOutput>(
@@ -1118,10 +1149,7 @@ impl Kcp {
             })
         {
             self.emit_batch(sink, batch, &mut lost).await?;
-            if self.ack_head > 0 {
-                self.acklist.clear();
-                self.ack_head = 0;
-            }
+            self.clear_acklist();
             return Err(KcpError::IoError(
                 "Connection lost due to too many retransmissions".to_string(),
             ));
@@ -1194,10 +1222,7 @@ impl Kcp {
         }
 
         self.emit_batch(sink, batch, &mut lost).await?;
-        if self.ack_head > 0 {
-            self.acklist.clear();
-            self.ack_head = 0;
-        }
+        self.clear_acklist();
         self.has_unsent = false;
         self.first_unsent = len;
         if start_idx == 0 {
@@ -1247,6 +1272,13 @@ impl Kcp {
                 && self.probe == 0
                 && probe_idle
             {
+                // 连续两个周期刷新均完全空闲后才触发阶梯缩容，避免突发传输间隙反复重分配。
+                if self.idle_ticks < 2 {
+                    self.idle_ticks += 1;
+                    if self.idle_ticks == 2 {
+                        self.shrink_idle_buffers();
+                    }
+                }
                 return false;
             }
         }
@@ -2321,5 +2353,117 @@ mod tests {
         kcp.send(b"hello").unwrap();
         kcp.update(1000 + interval).await.unwrap();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_idle_shrink_after_burst_releases_capacity_and_preserves_transfer() {
+        let cfg = KcpConfig::fast_mode_with_wnd(256, 256);
+        let mut sender = Kcp::new(99, cfg.clone()).unwrap();
+        let mut receiver = Kcp::new(99, cfg).unwrap();
+        sender.rmt_wnd = 256;
+        sender.peer_seen = true;
+        receiver.rmt_wnd = 256;
+        receiver.peer_seen = true;
+
+        let up: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let down: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let up_sink = up.clone();
+        sender.set_output(move |d| {
+            let sink = up_sink.clone();
+            Box::pin(async move {
+                let len = d.len();
+                sink.lock().unwrap().push(d);
+                Ok(len)
+            })
+        });
+        let down_sink = down.clone();
+        receiver.set_output(move |d| {
+            let sink = down_sink.clone();
+            Box::pin(async move {
+                let len = d.len();
+                sink.lock().unwrap().push(d);
+                Ok(len)
+            })
+        });
+
+        // 突发 200 段，迫使 snd_queue/snd_buf/rcv_buf/rcv_queue/acklist 扩容至 > 64。
+        const BURST: usize = 200;
+        for i in 0..BURST {
+            let mut msg = vec![(i & 0xff) as u8; 1000];
+            msg[0] = (i >> 8) as u8;
+            sender.send(&msg).unwrap();
+        }
+        assert!(sender.snd_queue.inner.capacity() > 64);
+        sender.flush().await.unwrap();
+        assert!(sender.snd_queue.is_empty());
+        assert!(sender.snd_buf.inner.capacity() > 64);
+
+        // 先交付除首包外的全部数据报以填充 rcv_buf 与 acklist，再交付首包一次性释放到 rcv_queue。
+        let pkts: Vec<Vec<u8>> = std::mem::take(&mut *up.lock().unwrap());
+        assert!(pkts.len() >= 2);
+        for p in &pkts[1..] {
+            receiver.input(p).unwrap();
+        }
+        assert!(receiver.rcv_buf.inner.capacity() > 64);
+        assert!(receiver.acklist.capacity() > 64);
+        receiver.input(&pkts[0]).unwrap();
+        assert!(receiver.rcv_buf.is_empty());
+        assert!(receiver.rcv_queue.inner.capacity() > 64);
+
+        receiver.flush().await.unwrap();
+        assert!(receiver.acklist.is_empty());
+
+        for i in 0..BURST {
+            let msg = receiver.recv().unwrap();
+            assert_eq!(msg.len(), 1000);
+            assert_eq!(msg[0], (i >> 8) as u8);
+            assert_eq!(msg[1], (i & 0xff) as u8);
+        }
+        assert!(receiver.rcv_queue.is_empty());
+
+        let ack_pkts: Vec<Vec<u8>> = std::mem::take(&mut *down.lock().unwrap());
+        for p in &ack_pkts {
+            sender.input(p).unwrap();
+        }
+        assert!(sender.snd_buf.is_empty());
+
+        // 突发排空后经过连续空闲周期，两端 4 个 KcpDeque 与 acklist 同步阶梯缩容。
+        let mut sender_ts = sender.ts_flush.wrapping_add(sender.interval);
+        for _ in 0..3 {
+            sender.update(sender_ts).await.unwrap();
+            sender_ts = sender_ts.wrapping_add(sender.interval);
+        }
+        assert!(sender.snd_buf.inner.capacity() <= 64);
+        assert!(sender.snd_queue.inner.capacity() <= 64);
+
+        let mut receiver_ts = receiver.ts_flush.wrapping_add(receiver.interval);
+        for _ in 0..3 {
+            receiver.update(receiver_ts).await.unwrap();
+            receiver_ts = receiver_ts.wrapping_add(receiver.interval);
+        }
+        assert!(receiver.rcv_buf.inner.capacity() <= 64);
+        assert!(receiver.rcv_queue.inner.capacity() <= 64);
+        assert!(receiver.acklist.capacity() <= 64);
+
+        // AckSet.overflow 超限扩容后完全清空应阶梯缩容。
+        let mut ack_set = AckSet::new();
+        ack_set.insert(0);
+        for sn in 2000u32..2100u32 {
+            ack_set.insert(sn);
+        }
+        assert!(ack_set.overflow.capacity() > 64);
+        for sn in 2000u32..2100u32 {
+            ack_set.remove(sn);
+        }
+        assert!(ack_set.overflow.is_empty());
+        assert!(ack_set.overflow.capacity() <= 64);
+
+        // 缩容后继续正常收发，验证状态机零破坏。
+        sender.send(b"after-shrink").unwrap();
+        sender.flush().await.unwrap();
+        for p in std::mem::take(&mut *up.lock().unwrap()) {
+            receiver.input(&p).unwrap();
+        }
+        assert_eq!(receiver.recv().unwrap(), b"after-shrink");
     }
 }
