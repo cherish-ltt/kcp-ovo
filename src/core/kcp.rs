@@ -173,7 +173,7 @@ trait FrameOutput: Send {
     fn send_datagram(
         &mut self,
         output: &mut Option<SyncSlot<Pin<Box<dyn OutputInvoker>>>>,
-        datagram: &[u8],
+        buf: &mut Vec<u8>,
     ) -> impl Future<Output = KcpResult<()>> + Send;
 }
 
@@ -184,11 +184,11 @@ impl FrameOutput for CallbackSink {
     async fn send_datagram(
         &mut self,
         output: &mut Option<SyncSlot<Pin<Box<dyn OutputInvoker>>>>,
-        datagram: &[u8],
+        buf: &mut Vec<u8>,
     ) -> KcpResult<()> {
         let output = output.as_mut().ok_or(KcpError::OutputNotSet)?;
         let mut invoker = output.0.as_mut();
-        invoker.as_mut().start(datagram.to_vec());
+        invoker.as_mut().start(std::mem::take(buf));
         PollSend { invoker, done: false }.await.map(|_| ())
     }
 }
@@ -199,33 +199,86 @@ impl<S: DirectSender> FrameOutput for S {
     async fn send_datagram(
         &mut self,
         _output: &mut Option<SyncSlot<Pin<Box<dyn OutputInvoker>>>>,
-        datagram: &[u8],
+        buf: &mut Vec<u8>,
     ) -> KcpResult<()> {
-        self.send(datagram).await?;
+        self.send(buf).await?;
         Ok(())
     }
 }
 
-/// 发送合包缓冲区：与原版 C KCP `ikcp_flush` 一致，将多个段顺次拼入不超过 MTU 的单个数据报中发送。
-struct FlushBatch {
-    buf: Vec<u8>,
+const INLINE_DATA_COMMITS: usize = 16;
+
+#[derive(Clone, Copy)]
+struct DataCommit {
+    resendts: u64,
+    idx: u32,
+    xmit: u32,
+    rto: u32,
+    is_lost: bool,
+}
+
+/// 数据段提交记录：常规小批合包使用栈内联槽位，超限时自动溢出到堆向量以支持最大 MTU 合包。
+struct InlineCommits {
+    inline: [std::mem::MaybeUninit<DataCommit>; INLINE_DATA_COMMITS],
+    inline_len: usize,
+    overflow: Vec<DataCommit>,
+}
+
+impl InlineCommits {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [const { std::mem::MaybeUninit::uninit() }; INLINE_DATA_COMMITS],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, commit: DataCommit) {
+        if self.inline_len < INLINE_DATA_COMMITS {
+            self.inline[self.inline_len].write(commit);
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(commit);
+        }
+    }
+
+    #[inline]
+    fn drain_with(&mut self, mut f: impl FnMut(DataCommit)) {
+        let n = self.inline_len;
+        self.inline_len = 0;
+        for slot in &self.inline[..n] {
+            // SAFETY: `0..n` 均已通过 `push` 中的 `MaybeUninit::write` 初始化，且 `DataCommit: Copy`。
+            f(unsafe { slot.assume_init() });
+        }
+        for commit in self.overflow.drain(..) {
+            f(commit);
+        }
+    }
+}
+
+/// 发送合包缓冲区：将多个段顺次拼入不超过 MTU 的单个数据报中输出。
+struct FlushBatch<'a> {
+    buf: &'a mut Vec<u8>,
     mtu: usize,
     wask_pending: bool,
     wins_pending: bool,
     ack_count: usize,
-    data_commits: Vec<(usize, u32, u64, u64, bool)>,
+    data_commits: InlineCommits,
     xmit_count: u32,
 }
 
-impl FlushBatch {
-    fn new(mtu: usize) -> Self {
+impl<'a> FlushBatch<'a> {
+    #[inline]
+    fn new(buf: &'a mut Vec<u8>, mtu: usize) -> Self {
         Self {
-            buf: Vec::with_capacity(mtu),
+            buf,
             mtu,
             wask_pending: false,
             wins_pending: false,
             ack_count: 0,
-            data_commits: Vec::new(),
+            data_commits: InlineCommits::new(),
             xmit_count: 0,
         }
     }
@@ -236,18 +289,19 @@ impl FlushBatch {
     }
 
     #[inline]
-    fn push_control(&mut self, header: [u8; IKCP_OVERHEAD]) {
+    fn push_control(&mut self, header: [u8; IKCP_OVERHEAD], remaining_bytes_hint: usize) {
+        if self.buf.capacity() == 0 {
+            self.buf.reserve(remaining_bytes_hint.min(self.mtu).max(IKCP_OVERHEAD));
+        }
         self.buf.extend_from_slice(&header);
         self.xmit_count = self.xmit_count.wrapping_add(1);
     }
 
     #[inline]
-    fn push_data(
-        &mut self,
-        header: [u8; IKCP_OVERHEAD],
-        payload: &[u8],
-        commit: (usize, u32, u64, u64, bool),
-    ) {
+    fn push_data(&mut self, header: [u8; IKCP_OVERHEAD], payload: &[u8], commit: DataCommit) {
+        if self.buf.capacity() == 0 {
+            self.buf.reserve(IKCP_OVERHEAD + payload.len());
+        }
         self.buf.extend_from_slice(&header);
         self.buf.extend_from_slice(payload);
         self.data_commits.push(commit);
@@ -456,6 +510,7 @@ impl Kcp {
     }
 
     #[cfg(feature = "stream")]
+    #[inline]
     pub(crate) async fn flush_or_update<S: DirectSender>(
         &mut self,
         current: u64,
@@ -537,6 +592,35 @@ impl Kcp {
         }
         self.nsnd_que = self.nsnd_que.saturating_add(count);
         Ok(len)
+    }
+
+    /// 接管独立载荷缓冲区入队；消息模式单段且容量未过度膨胀时直接复用原缓冲区。
+    #[cfg(any(feature = "stream", test))]
+    pub(crate) fn send_owned(&mut self, data: Vec<u8>) -> KcpResult<usize> {
+        let len = data.len();
+        let mss = self.mss as usize;
+        Self::validate_send_size(len, mss, self.stream_mode)?;
+        if len == 0 {
+            return Ok(0);
+        }
+        if !self.stream_mode && len <= mss && data.capacity() <= len.saturating_mul(2) {
+            let wnd = self.rcv_wnd.saturating_sub(self.nrcv_que as u16);
+            let header = KcpPacketHeader::new(
+                self.conv,
+                KcpCmd::Push,
+                0,
+                wnd,
+                self.current as u32,
+                self.snd_nxt,
+                self.snd_una,
+                len as u32,
+            );
+            self.snd_queue.inner.push_back(Segment::new(KcpPacket::new_with_data(header, data)));
+            self.snd_nxt = self.snd_nxt.wrapping_add(1);
+            self.nsnd_que = self.nsnd_que.saturating_add(1);
+            return Ok(len);
+        }
+        self.send(&data)
     }
 
     pub(crate) fn validate_send_size(len: usize, mss: usize, stream_mode: bool) -> KcpResult<()> {
@@ -621,17 +705,23 @@ impl Kcp {
         Ok(data)
     }
 
-    /// 解析并处理底层数据包（支持原版 C KCP 多段合包，任意子段畸形或尾部残留字节时整包原子拒绝）
-    pub fn input(&mut self, mut data: &[u8]) -> KcpResult<()> {
+    /// 解析并处理底层数据包（支持多段合包，任意子段畸形或尾部残留字节时整包原子拒绝）
+    pub fn input(&mut self, data: &[u8]) -> KcpResult<()> {
         KcpPacketHeader::validate_datagram(data)?;
+        self.input_validated(data);
+        Ok(())
+    }
+
+    /// 处理已通过 `KcpPacketHeader::validate_datagram` 校验的数据报。
+    pub(crate) fn input_validated(&mut self, mut data: &[u8]) {
         while !data.is_empty() {
-            let header = KcpPacketHeader::read_slice(data)?;
+            let header = KcpPacketHeader::read_slice(data)
+                .expect("validated datagram must contain valid headers");
             let declared = header.len as usize;
             let buf = &data[IKCP_OVERHEAD..IKCP_OVERHEAD + declared];
             data = &data[IKCP_OVERHEAD + declared..];
             self.input_segment(header, buf);
         }
-        Ok(())
     }
 
     fn input_segment(&mut self, header: KcpPacketHeader, buf: &[u8]) {
@@ -877,13 +967,13 @@ impl Kcp {
     async fn emit_batch<S: FrameOutput>(
         &mut self,
         sink: &mut S,
-        batch: &mut FlushBatch,
+        batch: &mut FlushBatch<'_>,
         lost: &mut bool,
     ) -> KcpResult<()> {
         if batch.buf.is_empty() {
             return Ok(());
         }
-        sink.send_datagram(&mut self.output, &batch.buf).await?;
+        sink.send_datagram(&mut self.output, batch.buf).await?;
         self.xmit = self.xmit.wrapping_add(batch.xmit_count);
         if batch.wask_pending {
             self.probe &= !IKCP_ASK_SEND;
@@ -897,12 +987,13 @@ impl Kcp {
             self.ack_head += batch.ack_count;
             batch.ack_count = 0;
         }
-        for (idx, xmit, resendts, rto, is_lost) in batch.data_commits.drain(..) {
+        batch.data_commits.drain_with(|c| {
+            let idx = c.idx as usize;
             let seg = self.snd_buf.inner.get_mut(idx).unwrap();
-            seg.xmit = xmit;
-            seg.resendts = resendts;
-            seg.rto = rto;
-            if is_lost {
+            seg.xmit = c.xmit;
+            seg.resendts = c.resendts;
+            seg.rto = u64::from(c.rto);
+            if c.is_lost {
                 seg.fastack = 0;
                 if !*lost {
                     *lost = true;
@@ -911,11 +1002,11 @@ impl Kcp {
                     self.incr = 0;
                 }
             }
-            self.min_resendts_lb = min_ts(self.min_resendts_lb, resendts);
-            self.max_xmit = self.max_xmit.max(xmit);
+            self.min_resendts_lb = min_ts(self.min_resendts_lb, c.resendts);
+            self.max_xmit = self.max_xmit.max(c.xmit);
             self.max_fastack = self.max_fastack.max(seg.fastack);
             self.first_unsent = idx + 1;
-        }
+        });
         batch.buf.clear();
         batch.xmit_count = 0;
         Ok(())
@@ -926,6 +1017,7 @@ impl Kcp {
         self.flush_with(&mut CallbackSink, None).await
     }
 
+    #[inline(never)]
     async fn flush_with<S: FrameOutput>(
         &mut self,
         sink: &mut S,
@@ -968,31 +1060,32 @@ impl Kcp {
             self.probe |= IKCP_ASK_SEND;
         }
 
-        let mut batch = FlushBatch::new(self.mtu as usize);
-        if let Some(s) = scratch {
-            std::mem::swap(&mut batch.buf, s);
-            batch.buf.clear();
-            let result = self.flush_segments_batched(sink, &mut batch).await;
-            batch.buf.clear();
-            std::mem::swap(&mut batch.buf, s);
-            return result;
-        }
-        self.flush_segments_batched(sink, &mut batch).await
+        let mut local_buf = Vec::new();
+        let buf = scratch.unwrap_or(&mut local_buf);
+        buf.clear();
+        let mut batch = FlushBatch::new(buf, self.mtu as usize);
+        let result = self.flush_segments_batched(sink, &mut batch).await;
+        batch.buf.clear();
+        result
     }
 
     async fn flush_segments_batched<S: FrameOutput>(
         &mut self,
         sink: &mut S,
-        batch: &mut FlushBatch,
+        batch: &mut FlushBatch<'_>,
     ) -> KcpResult<()> {
         let mut lost = false;
+        let mut remaining_ctrl = usize::from((self.probe & IKCP_ASK_SEND) != 0)
+            + self.acklist.len().saturating_sub(self.ack_head)
+            + usize::from((self.probe & IKCP_ASK_TELL) != 0);
 
         if (self.probe & IKCP_ASK_SEND) != 0 {
             if batch.needs_flush(IKCP_OVERHEAD) {
                 self.emit_batch(sink, batch, &mut lost).await?;
             }
             let h = self.control_header(KcpCmd::Wask, 0, self.current as u32);
-            batch.push_control(h);
+            batch.push_control(h, remaining_ctrl * IKCP_OVERHEAD);
+            remaining_ctrl -= 1;
             batch.wask_pending = true;
         }
         for ack_idx in self.ack_head..self.acklist.len() {
@@ -1001,7 +1094,8 @@ impl Kcp {
             }
             let (sn, ts) = self.acklist[ack_idx];
             let h = self.control_header(KcpCmd::Ack, sn, ts);
-            batch.push_control(h);
+            batch.push_control(h, remaining_ctrl * IKCP_OVERHEAD);
+            remaining_ctrl -= 1;
             batch.ack_count += 1;
         }
         if (self.probe & IKCP_ASK_TELL) != 0 {
@@ -1009,7 +1103,7 @@ impl Kcp {
                 self.emit_batch(sink, batch, &mut lost).await?;
             }
             let h = self.control_header(KcpCmd::Wins, 0, self.current as u32);
-            batch.push_control(h);
+            batch.push_control(h, remaining_ctrl * IKCP_OVERHEAD);
             batch.wins_pending = true;
         }
 
@@ -1092,7 +1186,11 @@ impl Kcp {
                 self.emit_batch(sink, batch, &mut lost).await?;
             }
             let payload = &self.snd_buf.inner.get(idx).unwrap().kcp_packet.data;
-            batch.push_data(header, payload, (idx, xmit, resendts, rto, is_lost));
+            batch.push_data(
+                header,
+                payload,
+                DataCommit { resendts, idx: idx as u32, xmit, rto: rto as u32, is_lost },
+            );
         }
 
         self.emit_batch(sink, batch, &mut lost).await?;
@@ -1156,11 +1254,15 @@ impl Kcp {
     }
 
     /// 更新 KCP 状态：调整时钟并按需触发 flush
-    pub async fn update(&mut self, current: u64) -> KcpResult<()> {
-        if !self.should_flush_on_update(current) {
-            return Ok(());
+    #[inline]
+    pub fn update(&mut self, current: u64) -> impl Future<Output = KcpResult<()>> + Send + '_ {
+        let needs_flush = self.should_flush_on_update(current);
+        async move {
+            if needs_flush {
+                self.flush_with(&mut CallbackSink, None).await?;
+            }
+            Ok(())
         }
-        self.flush_with(&mut CallbackSink, None).await
     }
 
     /// 计算下次需要调用 `update` 的时间戳
@@ -2100,5 +2202,124 @@ mod tests {
         assert_eq!(kcp.acklist.len(), 2);
         assert_eq!(kcp.recv().unwrap(), b"one");
         assert_eq!(kcp.recv().unwrap(), b"two");
+    }
+
+    #[tokio::test]
+    async fn test_flush_max_mtu_overflow_commits() {
+        let cfg = KcpConfig {
+            mtu: 65507,
+            snd_wnd: 4096,
+            rcv_wnd: 4096,
+            nocwnd: true,
+            ..KcpConfig::fast_mode()
+        };
+        let mut sender = Kcp::new(99, cfg.clone()).unwrap();
+        let mut receiver = Kcp::new(99, cfg).unwrap();
+        sender.rmt_wnd = 4096;
+        sender.peer_seen = true;
+        sender.current = 1000;
+
+        let emitted = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let sink = emitted.clone();
+        sender.set_output(move |d| {
+            let sink = sink.clone();
+            Box::pin(async move {
+                let len = d.len();
+                sink.lock().unwrap().push(d);
+                Ok(len)
+            })
+        });
+
+        // 2620 * (24 + 1) = 65500 <= 65507，单包合包远超栈内联 16 槽，覆盖溢出队列提交。
+        const COUNT: usize = 2620;
+        for i in 0..COUNT {
+            sender.send(&[(i & 0xff) as u8]).unwrap();
+        }
+        sender.flush().await.unwrap();
+
+        let datagrams = emitted.lock().unwrap();
+        assert_eq!(datagrams.len(), 1, "全部小段应在最大 MTU 下合入单个数据报");
+        assert_eq!(datagrams[0].len(), COUNT * (IKCP_OVERHEAD + 1));
+        assert_eq!(sender.snd_buf.len(), COUNT);
+        assert!(sender.snd_buf.iter().all(|s| s.xmit == 1), "所有溢出提交段必须更新 xmit");
+
+        receiver.input(&datagrams[0]).unwrap();
+        for i in 0..COUNT {
+            assert_eq!(receiver.recv().unwrap(), vec![(i & 0xff) as u8]);
+        }
+    }
+
+    #[test]
+    fn test_send_owned_reuses_single_segment_buffer_and_guards_overcapacity() {
+        let mut kcp = Kcp::new(7, KcpConfig::fast_mode()).unwrap();
+        let owned = vec![0x5Au8; 64];
+        let orig_ptr = owned.as_ptr();
+        assert_eq!(kcp.send_owned(owned).unwrap(), 64);
+        let front = kcp.snd_queue.front().unwrap();
+        assert_eq!(front.kcp_packet.data.as_ptr(), orig_ptr);
+        assert_eq!(front.kcp_packet.data.len(), 64);
+
+        // 容量显著超出载荷长度时回退拷贝，避免滞留超大缓冲区。
+        let mut over = Vec::with_capacity(4096);
+        over.extend_from_slice(b"small");
+        assert_eq!(kcp.send_owned(over).unwrap(), 5);
+        let back = kcp.snd_queue.back().unwrap();
+        assert_eq!(back.kcp_packet.data, b"small");
+        assert!(back.kcp_packet.data.capacity() < 4096);
+
+        // 超 MSS 消息仍按多段切分。
+        let multi = vec![0x33u8; (kcp.mss as usize) * 2 + 10];
+        assert_eq!(kcp.send_owned(multi).unwrap(), (kcp.mss as usize) * 2 + 10);
+        assert_eq!(kcp.nsnd_que, 5);
+    }
+
+    #[test]
+    fn test_input_validated_matches_input_for_coalesced_datagram() {
+        let mut kcp = Kcp::new(55, KcpConfig::fast_mode()).unwrap();
+        let p0 = KcpPacket::new_with_data(
+            KcpPacketHeader::new(55, KcpCmd::Push, 0, 64, 200, 0, 0, 4),
+            b"ping".to_vec(),
+        )
+        .to_bytes()
+        .unwrap();
+        let p1 = KcpPacket::new_with_data(
+            KcpPacketHeader::new(55, KcpCmd::Push, 0, 64, 200, 1, 0, 4),
+            b"pong".to_vec(),
+        )
+        .to_bytes()
+        .unwrap();
+        let mut datagram = p0;
+        datagram.extend_from_slice(&p1);
+        KcpPacketHeader::validate_datagram(&datagram).unwrap();
+        kcp.input_validated(&datagram);
+        assert_eq!(kcp.recv().unwrap(), b"ping");
+        assert_eq!(kcp.recv().unwrap(), b"pong");
+    }
+
+    #[tokio::test]
+    async fn test_update_fast_path_skips_flush_when_idle() {
+        let mut kcp = Kcp::new(88, KcpConfig::fast_mode()).unwrap();
+        kcp.rmt_wnd = 64;
+        kcp.peer_seen = true;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        kcp.set_output(move |d| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move { Ok(d.len()) })
+        });
+
+        let interval = kcp.interval;
+        kcp.update(1000).await.unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 未到下次 flush 且无待发数据时，连续空轮询不应触发输出。
+        for t in 1001..(1000 + interval) {
+            kcp.update(t).await.unwrap();
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        kcp.send(b"hello").unwrap();
+        kcp.update(1000 + interval).await.unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
