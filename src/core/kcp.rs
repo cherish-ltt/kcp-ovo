@@ -299,7 +299,7 @@ pub struct Kcp {
     pub rcv_queue: KcpDeque,
     pub snd_buf: KcpDeque,
     pub rcv_buf: KcpDeque,
-    acklist: Vec<u32>,
+    acklist: Vec<(u32, u32)>,
     ack_head: usize,
     acknowledged: AckSet,
     min_resendts_lb: Option<u64>,
@@ -421,6 +421,11 @@ impl Kcp {
     }
 
     #[inline]
+    fn is_non_head_acked(&self, sn: u32) -> bool {
+        sn != self.snd_una && self.acknowledged.contains(sn)
+    }
+
+    #[inline]
     fn send_limit(&self) -> usize {
         let wnd = if self.peer_seen { self.snd_wnd.min(self.rmt_wnd) as usize } else { 1 };
         if self.nocwnd { wnd } else { wnd.min(self.cwnd as usize) }
@@ -486,7 +491,24 @@ impl Kcp {
         if len == 0 {
             return Ok(0);
         }
-        let count = len.div_ceil(mss);
+        let mut rest = data;
+        // 流模式下优先填满队尾未达 MSS 的待发段，避免小块写入产生碎片段。
+        if self.stream_mode
+            && let Some(back) = self.snd_queue.inner.back_mut()
+        {
+            let old_len = back.kcp_packet.data.len();
+            if old_len < mss {
+                let take = (mss - old_len).min(rest.len());
+                back.kcp_packet.data.extend_from_slice(&rest[..take]);
+                back.kcp_packet.header.len = back.kcp_packet.data.len() as u32;
+                back.kcp_packet.header.frg = 0;
+                rest = &rest[take..];
+                if rest.is_empty() {
+                    return Ok(len);
+                }
+            }
+        }
+        let count = rest.len().div_ceil(mss);
         self.snd_queue.inner.reserve(count);
         let wnd = self.rcv_wnd.saturating_sub(self.nrcv_que as u16);
         let mut frg = if self.stream_mode { 0 } else { count as u8 };
@@ -501,7 +523,7 @@ impl Kcp {
             0,
         );
 
-        for chunk in data.chunks(mss) {
+        for chunk in rest.chunks(mss) {
             if !self.stream_mode {
                 frg -= 1;
             }
@@ -634,6 +656,9 @@ impl Kcp {
                                 && let Some(seg) = self.snd_buf.inner.get_mut(i)
                             {
                                 seg.fastack = 0;
+                                if self.min_resendts_lb == Some(seg.resendts) {
+                                    self.resend_exact = false;
+                                }
                             }
                         }
                         if idx.is_none_or(|i| i > 0) {
@@ -649,7 +674,7 @@ impl Kcp {
                 if timediff_u32(header.sn, self.rcv_nxt.wrapping_add(self.rcv_wnd as u32)) >= 0 {
                     return;
                 }
-                self.acklist.push(header.sn);
+                self.acklist.push((header.sn, header.ts));
                 let diff = timediff_u32(header.sn, self.rcv_nxt);
                 if diff < 0 {
                     return;
@@ -731,6 +756,14 @@ impl Kcp {
         }
         if timediff_u32(una, self.snd_una) > 0 {
             self.snd_una = una;
+        }
+        // 新队头若此前已被单包确认并跳过重传，需重新纳入超时调度以兜底推进累计 una。
+        if let Some(front) = self.snd_buf.front()
+            && self.acknowledged.contains(front.kcp_packet.header.sn)
+        {
+            self.min_resendts_lb = min_ts(self.min_resendts_lb, front.resendts);
+            self.resend_exact = false;
+            self.snd_buf.dirty = true;
         }
         self.ts_lastack = self.current;
     }
@@ -827,13 +860,13 @@ impl Kcp {
     }
 
     #[inline]
-    fn control_header(&self, cmd: KcpCmd, sn: u32) -> [u8; IKCP_OVERHEAD] {
+    fn control_header(&self, cmd: KcpCmd, sn: u32, ts: u32) -> [u8; IKCP_OVERHEAD] {
         KcpPacketHeader::new(
             self.conv,
             cmd,
             0,
             self.rcv_wnd.saturating_sub(self.nrcv_que as u16),
-            self.current as u32,
+            ts,
             sn,
             self.rcv_nxt,
             0,
@@ -958,7 +991,7 @@ impl Kcp {
             if batch.needs_flush(IKCP_OVERHEAD) {
                 self.emit_batch(sink, batch, &mut lost).await?;
             }
-            let h = self.control_header(KcpCmd::Wask, 0);
+            let h = self.control_header(KcpCmd::Wask, 0, self.current as u32);
             batch.push_control(h);
             batch.wask_pending = true;
         }
@@ -966,8 +999,8 @@ impl Kcp {
             if batch.needs_flush(IKCP_OVERHEAD) {
                 self.emit_batch(sink, batch, &mut lost).await?;
             }
-            let sn = self.acklist[ack_idx];
-            let h = self.control_header(KcpCmd::Ack, sn);
+            let (sn, ts) = self.acklist[ack_idx];
+            let h = self.control_header(KcpCmd::Ack, sn, ts);
             batch.push_control(h);
             batch.ack_count += 1;
         }
@@ -975,7 +1008,7 @@ impl Kcp {
             if batch.needs_flush(IKCP_OVERHEAD) {
                 self.emit_batch(sink, batch, &mut lost).await?;
             }
-            let h = self.control_header(KcpCmd::Wins, 0);
+            let h = self.control_header(KcpCmd::Wins, 0, self.current as u32);
             batch.push_control(h);
             batch.wins_pending = true;
         }
@@ -983,7 +1016,8 @@ impl Kcp {
         let current = self.current;
         if (self.snd_buf.dirty || self.max_xmit >= self.dead_link)
             && self.snd_buf.iter().any(|seg| {
-                seg.xmit > 0
+                !self.is_non_head_acked(seg.kcp_packet.header.sn)
+                    && seg.xmit > 0
                     && seg.xmit >= self.dead_link
                     && (timediff_u32(current as u32, seg.resendts as u32) >= 0
                         || (self.fastresend > 0 && seg.fastack >= self.fastresend as u32))
@@ -1016,6 +1050,10 @@ impl Kcp {
         for idx in start_idx..len {
             let (header, seg_len, xmit, resendts, rto, is_lost) = {
                 let seg = self.snd_buf.inner.get(idx).unwrap();
+                // 非队头已单包确认段留在 snd_buf 中以保持索引连续，跳过重传与死链累计；队头保留重传以兜底推进 una。
+                if seg.xmit > 0 && self.is_non_head_acked(seg.kcp_packet.header.sn) {
+                    continue;
+                }
                 let (xmit, resendts, rto, is_lost) = if seg.xmit == 0 {
                     (1, current.wrapping_add(seg.rto).wrapping_add(rtomin), seg.rto, false)
                 } else if timediff_u32(current as u32, seg.resendts as u32) >= 0 {
@@ -1085,7 +1123,11 @@ impl Kcp {
                 self.has_unsent
                     || self.min_resendts_lb.is_some_and(|m| timediff_u64(current, m) >= 0)
             } else {
-                self.snd_buf.iter().any(|s| s.xmit == 0 || timediff_u64(current, s.resendts) >= 0)
+                self.snd_buf.iter().any(|s| {
+                    s.xmit == 0
+                        || (!self.is_non_head_acked(s.kcp_packet.header.sn)
+                            && timediff_u64(current, s.resendts) >= 0)
+                })
             };
         if !flush_due && !probe_due && !buf_due {
             return false;
@@ -1139,7 +1181,9 @@ impl Kcp {
                 if self.min_resendts_lb.is_some_and(&mut consider) {
                     return current;
                 }
-            } else if self.snd_buf.iter().any(|seg| consider(seg.resendts)) {
+            } else if self.snd_buf.iter().any(|seg| {
+                !self.is_non_head_acked(seg.kcp_packet.header.sn) && consider(seg.resendts)
+            }) {
                 return current;
             }
         }
@@ -1702,8 +1746,8 @@ mod tests {
         assert!(!*sent_ack.lock().unwrap(), "此时还没有待确认的 ACK");
 
         // Add acks to acklist (simulating input coming in) and set probe for Wask
-        kcp.acklist.push(42);
-        kcp.acklist.push(99);
+        kcp.acklist.push((42, now as u32));
+        kcp.acklist.push((99, now as u32));
         // Also ensure probe is set and timing condition met
         kcp.probe |= IKCP_ASK_SEND;
         kcp.ts_probe = now.wrapping_sub(1000); // past due
@@ -1979,7 +2023,7 @@ mod tests {
 
         // 触发 2 个待发 ACK + 1 个 Wask + 4 条小消息：
         // 每条 Ack=24B, Wask=24B, Push("ab")=26B；在 mtu=100 下必然合包且按 MTU 切分
-        kcp.acklist.extend_from_slice(&[10, 11]);
+        kcp.acklist.extend_from_slice(&[(10, 100), (11, 100)]);
         kcp.probe |= IKCP_ASK_SEND;
         for _ in 0..4 {
             kcp.send(b"ab").unwrap();
