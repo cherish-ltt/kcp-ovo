@@ -72,6 +72,20 @@ impl KcpDeque {
         self.dirty = true;
         self.inner.retain(f);
     }
+
+    /// 队列完全清空且容量超过默认窗口冗余阈值时按阶梯收缩，避免突发后长期滞留大块堆内存。
+    #[inline]
+    pub(crate) fn shrink_if_idle(&mut self) {
+        if self.inner.is_empty() && self.inner.capacity() > 64 {
+            self.shrink_cold();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn shrink_cold(&mut self) {
+        self.inner.shrink_to(32);
+    }
 }
 
 impl Default for KcpDeque {
