@@ -69,9 +69,9 @@ Stream 的发送接口成功表示数据已进入本地队列，并非对端已�
 <details>
 <summary>近期版本更新（最新 3 个版本）</summary>
 
+- [v0.15.0](.version/RELEASE-v0.15.0.md)
 - [v0.14.0](.version/RELEASE-v0.14.0.md)
 - [v0.13.0](.version/RELEASE-v0.13.0.md)
-- [v0.12.0](.version/RELEASE-v0.12.0.md)
 
 更多历史版本见 [.version/](.version/)。
 
@@ -96,7 +96,7 @@ Stream 的发送接口成功表示数据已进入本地队列，并非对端已�
 
 ```toml
 [dependencies]
-kcp-ovo = "0.14.0"
+kcp-ovo = "0.15.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
