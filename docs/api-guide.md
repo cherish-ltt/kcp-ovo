@@ -2,19 +2,17 @@
 
 ## 模块与类型
 
-- `kcp_ovo::stream::{KcpStream, KcpListener, StreamConfig}`：默认 `stream` feature 提供的异步消息 API。
-- `kcp_ovo::stream::{KcpSender, KcpListenerSender}`：供独立任务使用的可克隆发送句柄。
-- `kcp_ovo::stream::KcpDiagnostics`：带采样时刻的完整协议诊断快照。
-- `kcp_ovo::core::kcp::Kcp`：底层协议控制块。
-- `kcp_ovo::{KcpConfig, KcpError, KcpResult}`：协议配置和错误类型。
+- 根路径便捷重导出：`kcp_ovo::{Kcp, KcpConfig, KcpError, KcpErrorKind, KcpResult}`，开启 `stream` feature 时亦直接重导出 `kcp_ovo::{KcpStream, KcpListener, KcpSender, KcpListenerSender, StreamConfig, KcpDiagnostics}`。
+- 原模块路径完全保留兼容：`kcp_ovo::core::kcp::Kcp`、`kcp_ovo::stream::{KcpStream, KcpListener, StreamConfig, KcpSender, KcpListenerSender, KcpDiagnostics}`。
+- `KcpError` 提供常用判定辅助：`is_timeout()`、`is_invalid_config()`、`is_disconnected()`、`is_retryable()`。
 
 Stream API 不实现 `std::io::Read` / `Write`，监听器不提供 `accept` 或 `try_accept`。完整可运行的双进程示例见 [README](../README.md#-快速开始)。
 
 ## 客户端与监听器
 
-`KcpStream::connect(addr).await` 或 `connect_with_config(addr, config).await` 创建客户端。`send(&[u8]).await` 入队消息，`recv().await` 返回一条 `Vec<u8>` 消息；`try_send` / `try_recv` 不等待。`remote_addr` 返回所选地址，`is_connected` 表示本地任务仍在运行，并不证明远端可达。主机名使用解析出的第一个地址，不自动尝试后续地址。
+`KcpStream::connect(addr).await` 或 `connect_with_config(addr, config).await` 创建客户端。`send(&[u8]).await` / `send_owned(Vec<u8>).await` 入队消息，`recv().await` 返回一条 `Vec<u8>` 消息；`try_send` / `try_send_owned` / `try_recv` 不等待。`local_addr()` 与 `remote_addr()` 返回本地和远端地址，`max_message_size()` 返回当前配置下单条消息上限，`is_connected` 表示本地任务仍在运行，并不证明远端可达。主机名使用解析出的第一个地址，不自动尝试后续地址。
 
-`KcpListener::bind(addr).await` 或 `bind_with_config(addr, config).await` 创建监听器；`local_addr` 返回实际绑定地址。`recv().await` 返回 `(Vec<u8>, SocketAddr)`，使用 `send_to(&data, addr).await` 回复已有会话。两者的 `close` 会停止后台任务并丢弃待处理数据，不等待发送确认。
+`KcpListener::bind(addr).await` 或 `bind_with_config(addr, config).await` 创建监听器；`local_addr()` 返回实际绑定地址，`max_message_size()` 返回单条消息上限，`session_count()` 无锁返回当前活跃会话数快照。`recv().await` 返回 `(Vec<u8>, SocketAddr)`，使用 `send_to(&data, addr).await` / `send_owned_to(data, addr).await` 或非阻塞 `try_send_to` / `try_send_owned_to` 回复已有会话。两者的 `close` 会停止后台任务并丢弃待处理数据，不等待发送确认。
 
 所有 connect/bind 构造函数的地址参数满足 `std::net::ToSocketAddrs + Send + 'static`，
 支持标准库地址类型及自定义实现。地址解析在后台执行，不阻塞异步执行线程；

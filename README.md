@@ -69,18 +69,19 @@ Stream 的发送接口成功表示数据已进入本地队列，并非对端已�
 <details>
 <summary>近期版本更新（最新 3 个版本）</summary>
 
+- [v0.15.0](.version/RELEASE-v0.15.0.md)
 - [v0.14.0](.version/RELEASE-v0.14.0.md)
 - [v0.13.0](.version/RELEASE-v0.13.0.md)
-- [v0.12.0](.version/RELEASE-v0.12.0.md)
 
 更多历史版本见 [.version/](.version/)。
 
 </details>
 
-### 独立任务发送
+### 独立任务发送与零拷贝入口
 
-`stream.sender()` 返回可克隆的 `KcpSender`，提供 `send`、`try_send` 和 `drain`；
-`listener.sender()` 返回 `KcpListenerSender`，提供 `send_to` 与 `drain_to`，只发送到已有会话。
+`stream.sender()` 返回可克隆的 `KcpSender`，提供 `send`、`send_owned`、`try_send`、`try_send_owned`、`max_message_size` 和 `drain`；
+`listener.sender()` 返回 `KcpListenerSender`，提供 `send_to`、`send_owned_to`、`try_send_to`、`try_send_owned_to` 与 `drain_to`，只发送到已有会话。
+当应用已持有 `Vec<u8>` 时，使用 `send_owned*` / `try_send_owned*`（底层亦提供 `Kcp::send_owned`）可直接移交所有权，避免额外载荷拷贝；常用类型已重导出至根路径（如 `use kcp_ovo::{Kcp, KcpConfig, KcpStream, KcpListener};`），原路径完全保留兼容。
 接收与关闭仍由原对象负责，发送句柄可独立移入任务，不需要应用增加命令转发队列。
 运行 `cargo run --example sender-handles` 可验证客户端和服务端的独立收发任务。
 
@@ -96,7 +97,7 @@ Stream 的发送接口成功表示数据已进入本地队列，并非对端已�
 
 ```toml
 [dependencies]
-kcp-ovo = "0.14.0"
+kcp-ovo = "0.15.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -201,7 +202,14 @@ let config = KcpConfig::stream_mode();
 // nocwnd=true 时拥塞窗口不参与调节，32 段的默认窗口就是吞吐硬上限
 let config = KcpConfig::fast_mode_with_wnd(512, 512);
 
-// 自定义配置
+// 链式 Builder 配置与单条消息上限查询
+let config = KcpConfig::fast_mode()
+    .with_mtu(1200)
+    .with_wnd(128, 256)
+    .with_fastresend(2);
+let max_msg = config.max_message_size(); // Some((1200 - 24) * 255)
+
+// 结构体字面量自定义配置（所有字段保持公开兼容）
 let config = KcpConfig {
     mtu: 1400,           // 最大传输单元
     interval: 20,        // 内部更新间隔(ms)
@@ -458,6 +466,7 @@ cargo test test_stream_mode
 | `torture.rs` | 极端链路叠加：成簇丢包、延迟尖刺不引发重传风暴、路径 MTU 黑洞上报死链、双向同时断网、回绕叠加断网、100 连接、零窗口探测有界 |
 | `udp_chaos.rs` | 真实 UDP 混沌：消息边界、垃圾报文、静默客户端隔离、40KB 消息；1/8/20 客户端持续精确回显与吞吐、RTT 分位数观测 |
 | `smoke.rs` | 秒级冒烟：预设配置与矩阵互连、首包学习 conv 后完成请求/回复、空输入与退化配置、未知对端探路、控制帧往返、同刻重复 update 不重发 |
+| `ckcp_wire_compat.rs` | 标准 C 版 KCP（`skywind3000/kcp`）线协议字节级兼容：24 字节小端头 Golden Vector、4 指令码（81–84）、`ACK.ts` 跨时钟偏移与回绕原样回显、多段合包收发、畸形包与未知指令整包原子拒绝、32 位 `sn`/`una`/`ts` 回绕、消息模式 `frg` 递减与流模式 `frg=0` |
 
 ```bash
 # 只跑黑盒测试

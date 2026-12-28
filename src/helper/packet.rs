@@ -80,7 +80,7 @@ impl KcpPacketHeader {
         Ok(buf)
     }
 
-    /// 只读校验整个 UDP 数据报是否由 1 个或多个合法 KCP 段无缝拼接而成，并返回首段头部。
+    /// 只读校验整个 UDP 数据报是否由 1 个或多个合法且同 `conv` 的 KCP 段无缝拼接而成，并返回首段头部。
     #[inline]
     pub(crate) fn validate_datagram(mut data: &[u8]) -> KcpResult<Self> {
         let first = Self::read_slice(data)?;
@@ -96,6 +96,9 @@ impl KcpPacketHeader {
                 return Ok(first);
             }
             cur = Self::read_slice(data)?;
+            if cur.conv != first.conv {
+                return Err(KcpError::IncompleteData(IncompleteDataType::PayloadErr));
+            }
         }
     }
 }

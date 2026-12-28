@@ -146,3 +146,65 @@ async fn selected_dependencies_and_standard_addresses_support_loopback() {
     .await
     .expect("loopback transfer timed out");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn root_reexports_builders_and_send_owned_work_for_downstream() {
+    use kcp_ovo::{KcpConfig, KcpListener, KcpStream, StreamConfig};
+
+    timeout(Duration::from_secs(10), async {
+        let stream_cfg = StreamConfig::default()
+            .with_update_interval(Duration::from_millis(10))
+            .with_connect_timeout(Duration::from_secs(3))
+            .with_max_sessions(8)
+            .with_idle_timeout(Duration::from_secs(30));
+        let kcp_cfg = KcpConfig::fast_mode().with_mtu(1200).with_wnd(64, 64);
+
+        let mut listener =
+            KcpListener::bind_with_kcp_config("127.0.0.1:0", stream_cfg.clone(), kcp_cfg.clone())
+                .await
+                .unwrap();
+        assert_eq!(listener.session_count(), 0);
+        assert_eq!(listener.max_message_size(), kcp_cfg.max_message_size().unwrap());
+
+        let mut client =
+            KcpStream::connect_with_kcp_config(listener.local_addr(), stream_cfg, kcp_cfg)
+                .await
+                .unwrap();
+        assert_ne!(client.local_addr().unwrap().port(), 0);
+        assert_eq!(client.max_message_size(), listener.max_message_size());
+
+        let sender = client.sender();
+        let listener_sender = listener.sender();
+        client.send_owned(b"downstream-owned".to_vec()).await.unwrap();
+        let (msg, peer) = listener.recv().await.unwrap();
+        assert_eq!(msg, b"downstream-owned");
+        assert_eq!(listener.session_count(), 1);
+
+        listener.send_owned_to(msg, peer).await.unwrap();
+        assert_eq!(client.recv().await.unwrap(), b"downstream-owned");
+
+        sender.try_send_owned(b"try-owned".to_vec()).unwrap();
+        let (msg2, peer2) = listener.recv().await.unwrap();
+        assert_eq!(peer2, peer);
+        assert_eq!(msg2, b"try-owned");
+
+        listener_sender.try_send_owned_to(msg2, peer).unwrap();
+        assert_eq!(client.recv().await.unwrap(), b"try-owned");
+
+        let oversized = client.send_owned(vec![0u8; client.max_message_size() + 1]).await;
+        assert!(oversized.unwrap_err().is_invalid_config());
+
+        // 等待双方确认排空再关闭，避免在途 ACK 落到 close_session 之后立即重建同地址会话。
+        listener.drain_to(peer, Duration::from_secs(2)).await.unwrap();
+        client.drain(Duration::from_secs(2)).await.unwrap();
+        client.close().unwrap();
+        let closed_err = sender.try_send_owned(b"after-close".to_vec()).unwrap_err();
+        assert!(closed_err.is_disconnected());
+
+        assert!(listener.close_session(peer).await.unwrap());
+        assert_eq!(listener.session_count(), 0);
+        listener.close().unwrap();
+    })
+    .await
+    .expect("downstream ergonomic test timed out");
+}

@@ -372,3 +372,40 @@ fn rejected_first_packet_does_not_choose_conversation() {
         assert_eq!(&kcp.recv().unwrap()[..], b"valid first message");
     }
 }
+
+/// 多段合包混合不同 conv 时必须整包原子拒绝，不得消费首段或污染状态
+#[tokio::test]
+async fn coalesced_datagram_with_mixed_conv_is_atomically_rejected() {
+    for initial_conv in [0u32, 1u32] {
+        let mut kcp = kcp_ovo::core::kcp::Kcp::new(initial_conv, KcpConfig::fast_mode()).unwrap();
+        let mut mixed = push_packet(1, 0, b"first");
+        mixed.extend_from_slice(&push_packet(2, 1, b"second"));
+
+        assert!(kcp.input(&mixed).is_err());
+        assert_eq!(kcp.getconv(), initial_conv);
+        assert!(!kcp.peer_seen);
+        assert_eq!(kcp.rcv_nxt, 0);
+        assert_eq!(kcp.nrcv_que, 0);
+
+        // 随后同 conv 的合法合包仍可完整消费
+        let mut valid = push_packet(1, 0, b"ok1");
+        valid.extend_from_slice(&push_packet(1, 1, b"ok2"));
+        kcp.input(&valid).unwrap();
+        assert_eq!(kcp.getconv(), 1);
+        assert_eq!(kcp.recv().unwrap(), b"ok1");
+        assert_eq!(kcp.recv().unwrap(), b"ok2");
+    }
+}
+
+/// conv=0 的实例在收到首个 conv=0 合法包后即锁定会话，后续非零 conv 包不得篡改 conv
+#[test]
+fn zero_conv_is_locked_after_first_packet() {
+    let mut kcp = kcp_ovo::core::kcp::Kcp::new(0, KcpConfig::fast_mode()).unwrap();
+    kcp.input(&push_packet(0, 0, b"legit")).unwrap();
+    assert_eq!(kcp.getconv(), 0);
+    assert_eq!(kcp.recv().unwrap(), b"legit");
+
+    kcp.input(&push_packet(0xBEEF, 1, b"hijack")).unwrap();
+    assert_eq!(kcp.getconv(), 0, "锁定 conv=0 后不得被后续外来 conv 篡改");
+    assert!(kcp.recv().is_err(), "外来 conv 的数据段不得进入接收队列");
+}
