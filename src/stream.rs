@@ -32,6 +32,55 @@ use state::{Diagnostics, Lifecycle, SendCommand, StopGuard, finish_drain, stoppe
 
 pub const CHANNEL_SIZE: usize = 64;
 pub const BUFFER_SIZE: usize = u16::MAX as usize;
+const LISTENER_RECV_POOL_CAP: usize = 8;
+
+/// 监听器共享有界 UDP 接收缓冲池：按瞬时并发度按需借出与归还，避免多 worker 下每线程常驻副本或多监听器各自独占 64 KiB。
+static LISTENER_RECV_POOL: std::sync::Mutex<Vec<Box<[u8; BUFFER_SIZE]>>> =
+    std::sync::Mutex::new(Vec::new());
+
+struct PooledRecvBuf(Option<Box<[u8; BUFFER_SIZE]>>);
+
+impl PooledRecvBuf {
+    #[inline]
+    fn acquire() -> Self {
+        let buf = LISTENER_RECV_POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_else(|| {
+                vec![0u8; BUFFER_SIZE].into_boxed_slice().try_into().expect("buffer size matches")
+            });
+        Self(Some(buf))
+    }
+}
+
+impl std::ops::Deref for PooledRecvBuf {
+    type Target = [u8; BUFFER_SIZE];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("buffer present")
+    }
+}
+
+impl std::ops::DerefMut for PooledRecvBuf {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("buffer present")
+    }
+}
+
+impl Drop for PooledRecvBuf {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(buf) = self.0.take() {
+            let mut pool = LISTENER_RECV_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < LISTENER_RECV_POOL_CAP {
+                pool.push(buf);
+            }
+        }
+    }
+}
 
 thread_local! {
     /// 每个工作线程复用的最大 UDP 数据报接收缓冲；借用仅限同步 `try_recv` 作用域内，绝不跨越 `.await`。
@@ -751,7 +800,6 @@ impl ListenerLoop {
         let _stopped = StopGuard(self.lifecycle.clone());
         let _cleanup = Cleanup(self.clients.clone());
         let wake = self.wake.clone();
-        let mut buf = vec![0; BUFFER_SIZE];
         let mut ticker = interval(update_interval);
         let mut cleanup_interval = interval(self.idle_timeout.min(Duration::from_secs(1)));
         let mut touched: Vec<SocketAddr> = Vec::with_capacity(64);
@@ -777,8 +825,12 @@ impl ListenerLoop {
                         return;
                     }
                 }
-                result = socket.recv_from(&mut buf) => {
-                    if !self.handle_udp_batch(&socket, &recv_tx, result, &mut buf, &mut touched).await {
+                res = socket.readable() => {
+                    if let Err(e) = res {
+                        error!("socket.readable err: {}", e);
+                        return;
+                    }
+                    if !self.handle_udp_batch(&socket, &recv_tx, &mut touched).await {
                         return;
                     }
                 }
@@ -819,44 +871,40 @@ impl ListenerLoop {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn handle_udp_batch(
         &mut self,
         socket: &UdpSocket,
         recv_tx: &Sender<ReceivedMessage>,
-        mut cur: io::Result<(usize, SocketAddr)>,
-        buf: &mut [u8],
         touched: &mut Vec<SocketAddr>,
     ) -> bool {
         let batch_now = Instant::now();
         touched.clear();
-        for batch_idx in 0..256 {
-            let (size, addr) = match cur {
-                Ok(pair) => pair,
-                Err(e) if batch_idx > 0 && e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => {
-                    error!("socket.recv_from err: {}", e);
-                    return false;
-                },
-            };
-            if let Ok(header) = KcpPacketHeader::validate_datagram(&buf[..size]) {
-                let ready = match self.sessions.get(&addr) {
-                    Some(s) => s.conv == header.conv,
-                    None => self.admit_session(addr, header.conv, batch_now),
+        {
+            let mut buf = PooledRecvBuf::acquire();
+            for _ in 0..256 {
+                let (size, addr) = match socket.try_recv_from(&mut buf[..]) {
+                    Ok(pair) => pair,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => {
+                        error!("socket.try_recv_from err: {}", e);
+                        return false;
+                    },
                 };
-                if ready && let Some(s) = self.sessions.get_mut(&addr) {
-                    s.last_active = batch_now;
-                    s.kcp.input_validated(&buf[..size]);
-                    if !s.touched {
-                        s.touched = true;
-                        touched.push(addr);
+                if let Ok(header) = KcpPacketHeader::validate_datagram(&buf[..size]) {
+                    let ready = match self.sessions.get(&addr) {
+                        Some(s) => s.conv == header.conv,
+                        None => self.admit_session(addr, header.conv, batch_now),
+                    };
+                    if ready && let Some(s) = self.sessions.get_mut(&addr) {
+                        s.last_active = batch_now;
+                        s.kcp.input_validated(&buf[..size]);
+                        if !s.touched {
+                            s.touched = true;
+                            touched.push(addr);
+                        }
                     }
                 }
             }
-            if batch_idx == 255 {
-                break;
-            }
-            cur = socket.try_recv_from(buf);
         }
         if !touched.is_empty() {
             let now_ms = current_millis();
