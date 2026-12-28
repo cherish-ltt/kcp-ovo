@@ -890,9 +890,12 @@ impl Kcp {
         Ok(len)
     }
 
-    /// 接管独立载荷缓冲区入队；消息模式单段且容量未过度膨胀时直接复用原缓冲区。
-    #[cfg(any(feature = "stream", test))]
-    pub(crate) fn send_owned(&mut self, data: Vec<u8>) -> KcpResult<usize> {
+    /// 接管独立载荷缓冲区入队（零拷贝快速路径）。
+    ///
+    /// 当处于消息模式（`!stream_mode`）、载荷长度不超过单段 `mss` 且缓冲区容量未超过长度两倍时，
+    /// 直接将传入的 `Vec<u8>` 移入发送队列而不产生额外堆分配或载荷拷贝；多段消息、流模式或
+    /// 容量过度膨胀的缓冲区自动回退到标准分片逻辑。返回入队字节数，超限时返回 `InvalidConfig`。
+    pub fn send_owned(&mut self, data: Vec<u8>) -> KcpResult<usize> {
         let len = data.len();
         let mss = self.mss as usize;
         Self::validate_send_size(len, mss, self.stream_mode)?;
