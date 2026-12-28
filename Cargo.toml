@@ -137,6 +137,10 @@ path = "tests/udp_chaos.rs"
 name = "smoke"
 path = "tests/smoke.rs"
 
+[[test]]
+name = "ckcp_wire_compat"
+path = "tests/ckcp_wire_compat.rs"
+
 [[bench]]
 name = "kcp-transfer"
 path = "benches/kcp-transfer.rs"
