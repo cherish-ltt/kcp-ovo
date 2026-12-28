@@ -2,6 +2,7 @@
 //!
 //! 本模块提供类似TCP的异步消息 `send` / `recv` 接口，自动管理UDP收发与KCP状态机。
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -31,6 +32,85 @@ use state::{Diagnostics, Lifecycle, SendCommand, StopGuard, finish_drain, stoppe
 
 pub const CHANNEL_SIZE: usize = 64;
 pub const BUFFER_SIZE: usize = u16::MAX as usize;
+const LISTENER_RECV_POOL_CAP: usize = 8;
+
+/// 监听器共享有界 UDP 接收缓冲池：按瞬时并发度按需借出与归还，避免多 worker 下每线程常驻副本或多监听器各自独占 64 KiB。
+static LISTENER_RECV_POOL: std::sync::Mutex<Vec<Box<[u8; BUFFER_SIZE]>>> =
+    std::sync::Mutex::new(Vec::new());
+
+struct PooledRecvBuf(Option<Box<[u8; BUFFER_SIZE]>>);
+
+impl PooledRecvBuf {
+    #[inline]
+    fn acquire() -> Self {
+        let buf = LISTENER_RECV_POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_else(|| {
+                vec![0u8; BUFFER_SIZE].into_boxed_slice().try_into().expect("buffer size matches")
+            });
+        Self(Some(buf))
+    }
+}
+
+impl std::ops::Deref for PooledRecvBuf {
+    type Target = [u8; BUFFER_SIZE];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("buffer present")
+    }
+}
+
+impl std::ops::DerefMut for PooledRecvBuf {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("buffer present")
+    }
+}
+
+impl Drop for PooledRecvBuf {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(buf) = self.0.take() {
+            let mut pool = LISTENER_RECV_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < LISTENER_RECV_POOL_CAP {
+                pool.push(buf);
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// 每个工作线程复用的最大 UDP 数据报接收缓冲；借用仅限同步 `try_recv` 作用域内，绝不跨越 `.await`。
+    static CLIENT_RECV_BUF: RefCell<Box<[u8; BUFFER_SIZE]>> = RefCell::new(
+        vec![0u8; BUFFER_SIZE].into_boxed_slice().try_into().expect("buffer size matches"),
+    );
+}
+
+fn recv_client_batch(socket: &UdpSocket, kcp: &mut Kcp) -> (bool, bool) {
+    CLIENT_RECV_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        let mut received = false;
+        for _ in 0..256 {
+            match socket.try_recv(&mut buf[..]) {
+                Ok(n) => {
+                    received = true;
+                    if let Err(e) = kcp.input(&buf[..n]) {
+                        error!("kcp input err:{}", e);
+                    }
+                },
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return (true, received),
+                Err(e) => {
+                    error!("socket err:{}", e);
+                    return (false, received);
+                },
+            }
+        }
+        (true, received)
+    })
+}
 
 fn message_kcp(conv: u32, config: KcpConfig) -> KcpResult<Kcp> {
     if config.stream_mode {
@@ -115,33 +195,43 @@ enum FlushMode {
     WindowReopen,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlushOutcome {
+    Idle,
+    Flushed,
+    Failed,
+}
+
 async fn flush_kcp<S: DirectSender>(
     kcp: &mut Kcp,
     now: u64,
     mode: FlushMode,
     scratch: &mut Vec<u8>,
     sink: &mut S,
-) -> bool {
+) -> FlushOutcome {
     let should_flush = match mode {
         FlushMode::Periodic => false,
         FlushMode::Immediate => {
             if !kcp.has_immediate_output() {
-                return true;
+                return FlushOutcome::Idle;
             }
             true
         },
         FlushMode::WindowReopen => {
             if !kcp.has_immediate_output() && !kcp.needs_window_tell() {
-                return true;
+                return FlushOutcome::Idle;
             }
             true
         },
     };
-    if let Err(e) = kcp.flush_or_update(now, should_flush, scratch, sink).await {
-        error!("kcp flush err:{}", e);
-        return false;
+    match kcp.flush_or_update(now, should_flush, scratch, sink).await {
+        Ok(true) => FlushOutcome::Flushed,
+        Ok(false) => FlushOutcome::Idle,
+        Err(e) => {
+            error!("kcp flush err:{}", e);
+            FlushOutcome::Failed
+        },
     }
-    true
 }
 
 fn deliver_one<M>(
@@ -199,7 +289,7 @@ fn drain_send_commands(
         match cmd {
             Ok(SendCommand::Data(data)) => {
                 consumed = true;
-                if let Err(e) = kcp.send(&data) {
+                if let Err(e) = kcp.send_owned(data) {
                     error!("send data err:{}", e);
                     return (true, consumed);
                 }
@@ -235,7 +325,6 @@ async fn run_client_actor(
 ) {
     let _stopped = StopGuard(ctx.lifecycle);
     let mut sink = UdpSink { socket: &ctx.socket, peer: None, wait: ctx.wait };
-    let mut buf = vec![0; BUFFER_SIZE];
     let mut ticker = interval(ctx.update_interval);
     let mut scratch = Vec::with_capacity(kcp.mtu as usize);
     let mut pending = None;
@@ -254,34 +343,27 @@ async fn run_client_actor(
                 deliver_one(&mut kcp, permit, &wrap, &mut diag_dirty);
             }
             _ = ticker.tick() => {
-                if !flush_kcp(&mut kcp, current_millis(), FlushMode::Periodic, &mut scratch, &mut sink).await {
+                match flush_kcp(&mut kcp, current_millis(), FlushMode::Periodic, &mut scratch, &mut sink).await {
+                    FlushOutcome::Failed => break,
+                    FlushOutcome::Flushed => diag_dirty = true,
+                    FlushOutcome::Idle => {},
+                }
+            }
+            res = ctx.socket.readable() => {
+                if let Err(e) = res {
+                    error!("socket err:{}", e);
                     break;
                 }
-                diag_dirty = true;
-            }
-            res = ctx.socket.recv(&mut buf) => {
-                let mut cur = res;
-                let mut closed = false;
-                for i in 0..256 {
-                    match cur {
-                        Ok(n) => {
-                            if let Err(e) = kcp.input(&buf[..n]) {
-                                error!("kcp input err:{}", e);
-                            }
-                            if i == 255 { break; }
-                            cur = ctx.socket.try_recv(&mut buf);
-                        },
-                        Err(e) if i > 0 && e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(e) => {
-                            error!("socket err:{}", e);
-                            closed = true;
-                            break;
-                        },
-                    }
+                let (ok, received) = recv_client_batch(&ctx.socket, &mut kcp);
+                if !ok {
+                    break;
                 }
-                if closed { break; }
+                if !received {
+                    continue;
+                }
                 let drained = drain_readable(&mut kcp, &recv_tx, &wrap, &mut diag_dirty);
-                if !flush_kcp(&mut kcp, current_millis(), FlushMode::Immediate, &mut scratch, &mut sink).await
+                if flush_kcp(&mut kcp, current_millis(), FlushMode::Immediate, &mut scratch, &mut sink).await
+                    == FlushOutcome::Failed
                     || drained.is_none()
                 {
                     break;
@@ -294,7 +376,10 @@ async fn run_client_actor(
             result = cmd_rx.recv(), if pending.is_none() => {
                 let Some(cmd) = result else { break };
                 let (fatal, _) = drain_send_commands(Some(cmd), &mut kcp, &mut cmd_rx, &mut pending);
-                if fatal || !flush_kcp(&mut kcp, current_millis(), FlushMode::Immediate, &mut scratch, &mut sink).await {
+                if fatal
+                    || flush_kcp(&mut kcp, current_millis(), FlushMode::Immediate, &mut scratch, &mut sink).await
+                        == FlushOutcome::Failed
+                {
                     break;
                 }
                 diag_dirty = true;
@@ -519,6 +604,7 @@ struct ListenerSession {
     diagnostics: Diagnostics,
     last_active: Instant,
     queued_readable: bool,
+    touched: bool,
 }
 
 struct ListenerLoop {
@@ -593,6 +679,7 @@ impl ListenerLoop {
                 diagnostics,
                 last_active: now,
                 queued_readable: false,
+                touched: false,
             },
         );
         true
@@ -627,12 +714,22 @@ impl ListenerLoop {
     ) {
         let Some(s) = self.sessions.get_mut(&addr) else { return };
         let mut sink = UdpSink { socket, peer: Some(addr), wait: Duration::from_millis(100) };
-        if !flush_kcp(&mut s.kcp, now, mode, &mut self.scratch, &mut sink).await {
-            self.remove_session(addr);
-            return;
+        match flush_kcp(&mut s.kcp, now, mode, &mut self.scratch, &mut sink).await {
+            FlushOutcome::Failed => {
+                self.remove_session(addr);
+            },
+            FlushOutcome::Flushed => {
+                s.diagnostics.update(&s.kcp);
+                finish_drain(&s.kcp, &mut s.pending, &s.lifecycle);
+            },
+            FlushOutcome::Idle => {
+                if !matches!(mode, FlushMode::Periodic) {
+                    s.diagnostics.update(&s.kcp);
+                }
+                // 即使周期刷新空闲，仍须推进挂起 `drain_to` 的完成与取消回收。
+                finish_drain(&s.kcp, &mut s.pending, &s.lifecycle);
+            },
         }
-        s.diagnostics.update(&s.kcp);
-        finish_drain(&s.kcp, &mut s.pending, &s.lifecycle);
     }
 
     async fn process_session_commands(&mut self, socket: &UdpSocket, addr: SocketAddr, now: u64) {
@@ -703,7 +800,6 @@ impl ListenerLoop {
         let _stopped = StopGuard(self.lifecycle.clone());
         let _cleanup = Cleanup(self.clients.clone());
         let wake = self.wake.clone();
-        let mut buf = vec![0; BUFFER_SIZE];
         let mut ticker = interval(update_interval);
         let mut cleanup_interval = interval(self.idle_timeout.min(Duration::from_secs(1)));
         let mut touched: Vec<SocketAddr> = Vec::with_capacity(64);
@@ -729,8 +825,12 @@ impl ListenerLoop {
                         return;
                     }
                 }
-                result = socket.recv_from(&mut buf) => {
-                    if !self.handle_udp_batch(&socket, &recv_tx, result, &mut buf, &mut touched).await {
+                res = socket.readable() => {
+                    if let Err(e) = res {
+                        error!("socket.readable err: {}", e);
+                        return;
+                    }
+                    if !self.handle_udp_batch(&socket, &recv_tx, &mut touched).await {
                         return;
                     }
                 }
@@ -771,48 +871,47 @@ impl ListenerLoop {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn handle_udp_batch(
         &mut self,
         socket: &UdpSocket,
         recv_tx: &Sender<ReceivedMessage>,
-        mut cur: io::Result<(usize, SocketAddr)>,
-        buf: &mut [u8],
         touched: &mut Vec<SocketAddr>,
     ) -> bool {
         let batch_now = Instant::now();
         touched.clear();
-        for batch_idx in 0..256 {
-            let (size, addr) = match cur {
-                Ok(pair) => pair,
-                Err(e) if batch_idx > 0 && e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => {
-                    error!("socket.recv_from err: {}", e);
-                    return false;
-                },
-            };
-            if let Ok(header) = KcpPacketHeader::validate_datagram(&buf[..size]) {
-                let ready = match self.sessions.get(&addr) {
-                    Some(s) => s.conv == header.conv,
-                    None => self.admit_session(addr, header.conv, batch_now),
+        {
+            let mut buf = PooledRecvBuf::acquire();
+            for _ in 0..256 {
+                let (size, addr) = match socket.try_recv_from(&mut buf[..]) {
+                    Ok(pair) => pair,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => {
+                        error!("socket.try_recv_from err: {}", e);
+                        return false;
+                    },
                 };
-                if ready && let Some(s) = self.sessions.get_mut(&addr) {
-                    s.last_active = batch_now;
-                    if let Err(e) = s.kcp.input(&buf[..size]) {
-                        error!("listener kcp input data err:{}", e);
-                    } else if !touched.contains(&addr) {
-                        touched.push(addr);
+                if let Ok(header) = KcpPacketHeader::validate_datagram(&buf[..size]) {
+                    let ready = match self.sessions.get(&addr) {
+                        Some(s) => s.conv == header.conv,
+                        None => self.admit_session(addr, header.conv, batch_now),
+                    };
+                    if ready && let Some(s) = self.sessions.get_mut(&addr) {
+                        s.last_active = batch_now;
+                        s.kcp.input_validated(&buf[..size]);
+                        if !s.touched {
+                            s.touched = true;
+                            touched.push(addr);
+                        }
                     }
                 }
             }
-            if batch_idx == 255 {
-                break;
-            }
-            cur = socket.try_recv_from(buf);
         }
         if !touched.is_empty() {
             let now_ms = current_millis();
             for &addr in touched.iter() {
+                if let Some(s) = self.sessions.get_mut(&addr) {
+                    s.touched = false;
+                }
                 if self.drain_session_readable(addr, recv_tx).is_none() {
                     return false;
                 }
@@ -1063,5 +1162,74 @@ mod test {
         assert_eq!(result, vec![10, 9, 8, 7, 6, 5]);
         done.send(()).unwrap();
         let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_listener_drain_does_not_block_subsequent_send_to() {
+        let cfg = StreamConfig { update_interval: Duration::from_millis(10), ..Default::default() };
+        let mut listener = KcpListener::bind_with_config("127.0.0.1:0", cfg).await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+
+        // 发送合法首包让监听器准入会话，但不回 ACK 使 drain_to 挂起。
+        let init = crate::helper::KcpPacket::new_with_data(
+            KcpPacketHeader::new(42, crate::KcpCmd::Push, 0, 32, 1, 0, 0, 4),
+            b"init".to_vec(),
+        )
+        .to_bytes()
+        .unwrap();
+        peer.send_to(&init, listener.local_addr()).await.unwrap();
+        let (msg, from) = timeout(Duration::from_secs(2), listener.recv()).await.unwrap().unwrap();
+        assert_eq!(msg, b"init");
+        assert_eq!(from, peer_addr);
+
+        listener.send_to(b"first", peer_addr).await.unwrap();
+        let drain_fut = listener.drain_to(peer_addr, Duration::from_secs(60));
+        assert!(timeout(Duration::from_millis(40), drain_fut).await.is_err());
+
+        // 取消挂起的 drain_to 后，后续 send_to 必须正常发出，不得永久阻塞。
+        listener.send_to(b"second", peer_addr).await.unwrap();
+        let mut buf = [0u8; 2048];
+        let found = timeout(Duration::from_secs(2), async {
+            loop {
+                let (n, _) = peer.recv_from(&mut buf).await.unwrap();
+                if buf[..n].windows(6).any(|w| w == b"second") {
+                    return true;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(found);
+    }
+
+    #[tokio::test]
+    async fn idle_listener_skips_redundant_diagnostics_updates() {
+        let cfg = StreamConfig { update_interval: Duration::from_millis(10), ..Default::default() };
+        let mut listener = KcpListener::bind_with_config("127.0.0.1:0", cfg.clone()).await.unwrap();
+        let mut client = KcpStream::connect_with_config(listener.local_addr(), cfg).await.unwrap();
+
+        client.send(b"ping").await.unwrap();
+        let (msg, peer_addr) =
+            timeout(Duration::from_secs(2), listener.recv()).await.unwrap().unwrap();
+        assert_eq!(msg, b"ping");
+        listener.send_to(b"pong", peer_addr).await.unwrap();
+        assert_eq!(timeout(Duration::from_secs(2), client.recv()).await.unwrap().unwrap(), b"pong");
+        client.drain(Duration::from_secs(2)).await.unwrap();
+        listener.drain_to(peer_addr, Duration::from_secs(2)).await.unwrap();
+
+        // 等待最近一次周期刷新落定后，连续空闲 tick 不应重复刷新诊断时间戳。
+        sleep(Duration::from_millis(30)).await;
+        let settled = listener.diagnostics_for(peer_addr).unwrap();
+        sleep(Duration::from_millis(60)).await;
+        let still_idle = listener.diagnostics_for(peer_addr).unwrap();
+        assert_eq!(still_idle.sampled_at, settled.sampled_at);
+
+        // 恢复收发后诊断时间戳必须推进。
+        client.send(b"wake").await.unwrap();
+        let (msg2, _) = timeout(Duration::from_secs(2), listener.recv()).await.unwrap().unwrap();
+        assert_eq!(msg2, b"wake");
+        let active = listener.diagnostics_for(peer_addr).unwrap();
+        assert!(active.sampled_at > settled.sampled_at);
     }
 }

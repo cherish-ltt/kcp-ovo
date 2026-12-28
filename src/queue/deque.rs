@@ -72,6 +72,34 @@ impl KcpDeque {
         self.dirty = true;
         self.inner.retain(f);
     }
+
+    /// 一阶段空闲缩容：队列已空且容量超过短突发缓冲阈值时收紧至 16。
+    #[inline]
+    pub(crate) fn shrink_stage1(&mut self) {
+        if self.inner.is_empty() && self.inner.capacity() > 16 {
+            self.shrink_stage1_cold();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn shrink_stage1_cold(&mut self) {
+        self.inner.shrink_to(16);
+    }
+
+    /// 二阶段空闲归零缩容：队列已空且仍持有堆容量时彻底释放回 0。
+    #[inline]
+    pub(crate) fn shrink_to_zero(&mut self) {
+        if self.inner.is_empty() && self.inner.capacity() > 0 {
+            self.shrink_to_zero_cold();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn shrink_to_zero_cold(&mut self) {
+        self.inner.shrink_to_fit();
+    }
 }
 
 impl Default for KcpDeque {
