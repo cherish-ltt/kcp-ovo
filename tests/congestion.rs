@@ -10,9 +10,11 @@
 
 mod common;
 
+use common::stress::{RawHeader, Sink, control_packet, raw_packet};
 use common::{Net, Rng, Sim};
 use kcp_ovo::KcpConfig;
 use kcp_ovo::core::kcp::Kcp;
+use kcp_ovo::helper::KcpCmd;
 
 #[tokio::test]
 async fn idle_updates_do_not_grow_congestion_window() {
@@ -253,4 +255,96 @@ async fn modes_have_comparable_throughput() {
         // normal 模式跑完 200 段的上限：慢启动爬升 + 拥塞避免的正常量级
         assert!(*t <= 20_000, "normal 模式吞吐异常：{ticks:?}");
     }
+}
+
+/// 拥塞窗口增长不得超过对端通告窗口 rmt_wnd
+#[tokio::test]
+async fn cwnd_growth_is_clamped_to_remote_window() {
+    let cfg_a = KcpConfig { nocwnd: false, snd_wnd: 128, rcv_wnd: 128, ..KcpConfig::normal_mode() };
+    let cfg_b = KcpConfig { nocwnd: false, snd_wnd: 16, rcv_wnd: 16, ..KcpConfig::normal_mode() };
+    let mut sim = Sim::asymmetric(cfg_a, cfg_b, Net::default(), 0xE0E0_0008);
+    let samples = cwnd_after_each_round(&mut sim, 40).await;
+    let peak = samples.iter().copied().max().unwrap_or(0);
+    assert!(peak <= 16, "cwnd 超过了对端通告窗口 rmt_wnd=16：峰值 {peak}，样本 {samples:?}");
+}
+
+/// 收到零窗 ACK 后不得把已有 cwnd 压零，对端重新开窗后仍可立即恢复发包
+#[tokio::test]
+async fn zero_rmt_wnd_does_not_collapse_cwnd_and_stall_recovery() {
+    let mut sink = Sink::new(KcpConfig { nocwnd: false, interval: 10, ..KcpConfig::normal_mode() });
+    sink.kcp.borrow_mut().input(&control_packet(1, KcpCmd::Wins, 16)).unwrap();
+    sink.kcp.borrow_mut().send(b"seg0").unwrap();
+    sink.update(0).await.unwrap();
+    sink.clear();
+
+    // 收到零窗 ACK 确认 sn=0：不得把 cwnd 压为 0
+    let zero_wnd_ack = raw_packet(
+        RawHeader { conv: 1, cmd: KcpCmd::Ack as u8, wnd: 0, ts: 0, sn: 0, una: 1, frg: 0 },
+        &[],
+    );
+    sink.kcp.borrow_mut().input(&zero_wnd_ack).unwrap();
+    assert!(sink.kcp.borrow().cwnd >= 1, "零窗通告不得把已有 cwnd 压零");
+
+    // 后续对端重新开窗至 1 时必须能立即发包，不得停滞
+    sink.kcp.borrow_mut().send(b"after-reopen").unwrap();
+    sink.kcp.borrow_mut().input(&control_packet(1, KcpCmd::Wins, 1)).unwrap();
+    sink.update(200).await.unwrap();
+    assert_eq!(sink.count_cmd(KcpCmd::Push), 1, "对端重新开窗后必须立即恢复发送");
+}
+
+/// Fast Recovery 的在途段数仅计入已成功发出的段，不把未发出段（xmit == 0）计入 inflight
+#[tokio::test]
+async fn fast_recovery_inflight_excludes_unsent_segments() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // MTU=40 -> MSS=16，每段 16 字节刚好独占一个 UDP 报，便于精确控制第 2 报开始失败
+    let cfg = KcpConfig {
+        mtu: 40,
+        fastresend: 2,
+        interval: 10,
+        nocwnd: false,
+        snd_wnd: 16,
+        rcv_wnd: 16,
+        ..KcpConfig::fast_mode()
+    };
+    let allow = Arc::new(AtomicUsize::new(3));
+    let mut kcp = Kcp::new(1, cfg).unwrap();
+    let allow_c = allow.clone();
+    kcp.set_output(move |data| {
+        let allow_c = allow_c.clone();
+        async move {
+            let cur = allow_c.load(Ordering::SeqCst);
+            if cur == 0 {
+                Err(kcp_ovo::KcpError::IoError("blocked".to_string()))
+            } else {
+                allow_c.store(cur - 1, Ordering::SeqCst);
+                Ok(data.len())
+            }
+        }
+    });
+    kcp.input(&control_packet(1, KcpCmd::Wins, 16)).unwrap();
+    kcp.cwnd = 16;
+    for _ in 0..10 {
+        kcp.send(&[0xABu8; 16]).unwrap();
+    }
+    // 仅允许前 3 段发出，第 4 段输出失败，此时 snd_buf 有 10 段但仅前 3 段 xmit == 1
+    assert!(kcp.update(0).await.is_err());
+    assert_eq!(kcp.nsnd_buf, 10);
+    assert_eq!(kcp.snd_buf.iter().take_while(|s| s.xmit > 0).count(), 3);
+
+    // 对 sn=1, 2 确认以触发 sn=0 的快速重传
+    for sn in [1u32, 2] {
+        let ack = raw_packet(
+            RawHeader { conv: 1, cmd: KcpCmd::Ack as u8, wnd: 16, ts: 0, sn, una: 0, frg: 0 },
+            &[],
+        );
+        kcp.input(&ack).unwrap();
+    }
+    // 放行 sn=0 快速重传（仅放行 1 报即可在 emit_batch 中完成 Fast Recovery 结算）
+    allow.store(1, Ordering::SeqCst);
+    let _ = kcp.update(20).await;
+    // 若误用 nsnd_buf=10 则 ssthresh=5, cwnd=7；仅计 xmit>0（3 段）时 ssthresh=max(3/2,2)=2, cwnd=4
+    assert_eq!(kcp.ssthresh, 2, "Fast Recovery 的 ssthresh 不得计入未发出的 xmit==0 段");
+    assert_eq!(kcp.cwnd, 4, "Fast Recovery 的 cwnd 不得计入未发出的 xmit==0 段");
 }

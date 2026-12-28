@@ -1070,3 +1070,75 @@ async fn head_segment_retains_rto_retransmit_when_una_does_not_advance() {
         .collect();
     assert_eq!(retrans_head1, vec![1], "新队头 sn=1 在 una 未覆盖前必须恢复 RTO 重传");
 }
+
+/// 重复 PUSH 或窗外 PUSH 携带合法 una 时，仍必须立即推进 snd_una，不得因早退漏确认
+#[tokio::test]
+async fn duplicate_or_out_of_window_push_still_advances_una() {
+    let mut sink = Sink::new(KcpConfig::fast_mode_with_wnd(16, 4));
+    sink.kcp.borrow_mut().input(&common::stress::control_packet(1, KcpCmd::Wins, 16)).unwrap();
+    sink.kcp.borrow_mut().send(b"seg0").unwrap();
+    sink.kcp.borrow_mut().send(b"seg1").unwrap();
+    sink.update(0).await.unwrap();
+    assert_eq!(sink.kcp.borrow().snd_una, 0);
+    assert_eq!(sink.kcp.borrow().nsnd_buf, 2);
+
+    // 先接收 sn=0 推进本地 rcv_nxt=1
+    sink.kcp.borrow_mut().input(&push_packet(1, 0, b"in0")).unwrap();
+    assert_eq!(sink.kcp.borrow().rcv_nxt, 1);
+
+    // 收到重复 PUSH(sn=0) 且携带 una=1：snd_una 必须立即推进到 1
+    let dup_push = common::stress::raw_packet(
+        RawHeader {
+            conv: 1,
+            cmd: KcpCmd::Push as u8,
+            wnd: 16,
+            sn: 0,
+            una: 1,
+            ..RawHeader::default()
+        },
+        b"in0",
+    );
+    sink.kcp.borrow_mut().input(&dup_push).unwrap();
+    assert_eq!(sink.kcp.borrow().snd_una, 1, "重复 PUSH 携带的合法 una=1 不得被早退跳过");
+    assert_eq!(sink.kcp.borrow().nsnd_buf, 1);
+
+    // 收到窗外 PUSH(sn=100, rcv_wnd=4) 且携带 una=2：snd_una 必须立即推进到 2
+    let oow_push = common::stress::raw_packet(
+        RawHeader {
+            conv: 1,
+            cmd: KcpCmd::Push as u8,
+            wnd: 16,
+            sn: 100,
+            una: 2,
+            ..RawHeader::default()
+        },
+        b"oow",
+    );
+    sink.kcp.borrow_mut().input(&oow_push).unwrap();
+    assert_eq!(sink.kcp.borrow().snd_una, 2, "窗外 PUSH 携带的合法 una=2 不得被早退跳过");
+    assert_eq!(sink.kcp.borrow().nsnd_buf, 0);
+}
+
+/// 按 check() 返回的 ts_probe 时刻调用 update() 必须触发窗口探测并推进下一次检查时刻，不得自旋
+#[tokio::test]
+async fn check_probe_deadline_executes_probe_without_spinning() {
+    let mut sink = Sink::new(KcpConfig { interval: 100, ..KcpConfig::default() });
+    // t=20 首次 update：发送 Wask 并安排 ts_probe = 5020, ts_flush = 120
+    sink.update(20).await.unwrap();
+    assert_eq!(sink.count_cmd(KcpCmd::Wask), 1);
+    let ts_probe = sink.kcp.borrow().ts_probe;
+    assert_eq!(ts_probe, 5020);
+
+    // 在 t=5000 触发常规 interval update：ts_flush 推进到 5100（越过 ts_probe=5020）
+    sink.clear();
+    sink.update(5000).await.unwrap();
+    assert_eq!(sink.count_cmd(KcpCmd::Wask), 0);
+
+    // check(5000) 返回 ts_probe=5020；到点调用 update(5020) 必须立刻发出 Wask 且不再返回 5020
+    let next = sink.kcp.borrow().check(5000);
+    assert_eq!(next, ts_probe);
+    sink.update(next).await.unwrap();
+    assert_eq!(sink.count_cmd(KcpCmd::Wask), 1, "到达 check() 返回的探测时刻必须发出 Wask");
+    let after = sink.kcp.borrow().check(next);
+    assert!(after > next, "触发探测后 check({next}) 必须前移，实际返回 {after}");
+}
