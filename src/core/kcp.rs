@@ -155,6 +155,12 @@ impl AckSet {
         }
     }
 
+    #[cfg(feature = "stream")]
+    #[inline]
+    fn has_capacity_to_shrink(&self) -> bool {
+        !self.overflow.is_empty() || self.overflow.capacity() > 0
+    }
+
     #[inline]
     fn shrink_stage1(&mut self) {
         if self.overflow.is_empty() && self.overflow.capacity() > 16 {
@@ -685,6 +691,116 @@ impl Kcp {
         (self.probe & IKCP_ASK_TELL) != 0
     }
 
+    /// 计算高层异步事件循环的下一次协议唤醒时刻（毫秒时间戳）。
+    ///
+    /// 返回 `None` 表示连接完全静默（无待发数据/重传/ACK/窗口探测，且二阶段空闲归零缩容已完成或无需缩容），
+    /// 事件循环可直接挂起等待外部 I/O 或发送命令，不再空转轮询。
+    #[cfg(feature = "stream")]
+    pub(crate) fn next_wakeup_ms(&self, current: u64) -> Option<u64> {
+        let mut earliest: Option<u64> = None;
+
+        if self.has_immediate_output() {
+            return Some(current);
+        }
+
+        if !self.snd_buf.is_empty() {
+            if !self.snd_buf.dirty
+                && !self.has_unsent
+                && let Some(ts) = self.min_resendts_lb
+            {
+                if timediff_u64(ts, current) <= 0 {
+                    return Some(current);
+                }
+                earliest = min_ts(earliest, ts);
+            } else {
+                for seg in self.snd_buf.iter() {
+                    if seg.xmit == 0 {
+                        return Some(current);
+                    }
+                    if !self.is_non_head_acked(seg.kcp_packet.header.sn) {
+                        if timediff_u64(seg.resendts, current) <= 0 {
+                            return Some(current);
+                        }
+                        earliest = min_ts(earliest, seg.resendts);
+                    }
+                }
+            }
+        }
+
+        if !self.snd_queue.is_empty() {
+            if self.rmt_wnd == 0 {
+                if self.probe_wait == 0 {
+                    return Some(current);
+                }
+                if timediff_u64(self.ts_probe, current) <= 0 {
+                    return Some(current);
+                }
+                earliest = min_ts(earliest, self.ts_probe);
+            } else if self.snd_buf.is_empty() {
+                let due = if self.updated { self.ts_flush } else { current };
+                if timediff_u64(due, current) <= 0 {
+                    return Some(current);
+                }
+                earliest = min_ts(earliest, due);
+            }
+        }
+
+        if (self.probe & IKCP_ASK_TELL) != 0 {
+            let due = if self.updated { self.ts_flush } else { current };
+            if timediff_u64(due, current) <= 0 {
+                return Some(current);
+            }
+            earliest = min_ts(earliest, due);
+        }
+
+        if self.rmt_wnd == 0 {
+            if self.probe_wait == 0 {
+                let due = if self.updated { self.ts_flush } else { current };
+                if timediff_u64(due, current) <= 0 {
+                    return Some(current);
+                }
+                earliest = min_ts(earliest, due);
+            } else {
+                if timediff_u64(self.ts_probe, current) <= 0 {
+                    return Some(current);
+                }
+                earliest = min_ts(earliest, self.ts_probe);
+            }
+        }
+
+        if self.idle_stage < 2 && self.queues_all_empty() && self.has_idle_capacity() {
+            let shrink_due = match self.idle_since {
+                None => current.wrapping_add(self.interval.max(1)),
+                Some(since) if self.idle_stage == 0 => {
+                    since.wrapping_add(self.interval.max(20).saturating_mul(2))
+                },
+                Some(since) => since.wrapping_add(IDLE_SHRINK_STAGE2_MS),
+            };
+            let due = if timediff_u64(shrink_due, current) <= 0 { current } else { shrink_due };
+            earliest = min_ts(earliest, due);
+        }
+
+        if let Some(ts) = earliest
+            && timediff_u64(ts, current) <= 0
+        {
+            return Some(current);
+        }
+        earliest
+    }
+
+    #[cfg(feature = "stream")]
+    #[inline]
+    fn has_idle_capacity(&self) -> bool {
+        self.snd_queue.inner.capacity() > 0
+            || self.snd_buf.inner.capacity() > 0
+            || self.rcv_queue.inner.capacity() > 0
+            || self.rcv_buf.inner.capacity() > 0
+            || self.acklist.capacity() > 0
+            || self.acknowledged.has_capacity_to_shrink()
+            || self.buf_pool.total_cap > 0
+            || self.buf_pool.bufs.capacity() > 0
+    }
+
     #[cfg(feature = "stream")]
     #[inline]
     pub(crate) async fn flush_or_update<S: DirectSender>(
@@ -701,6 +817,9 @@ impl Kcp {
                 self.ts_flush = current.wrapping_add(self.interval);
             }
         } else if !self.should_flush_on_update(current) {
+            if self.idle_stage < 2 && self.queues_all_empty() {
+                self.check_idle_shrink(current);
+            }
             return Ok(false);
         }
         self.flush_with(sender, Some(scratch)).await?;

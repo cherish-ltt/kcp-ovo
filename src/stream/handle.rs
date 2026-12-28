@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,11 +13,37 @@ use super::state::{Lifecycle, SendCommand, drain, stopped};
 use crate::core::kcp::Kcp;
 use crate::{KcpError, KcpResult};
 
-/// 监听器命令到达精准唤醒器：记录有待处理命令的会话地址并唤醒单任务事件循环。
+/// 监听器命令到达精准唤醒器：结合每会话边沿去重标记，将多发送端突发压缩为单次入队并低竞争唤醒事件循环。
 #[derive(Clone)]
 pub(super) struct CommandWake {
     addrs: Arc<Mutex<Vec<SocketAddr>>>,
     notify: Arc<Notify>,
+}
+
+/// 单会话唤醒去重令牌：仅在 `false -> true` 边沿向共享队列推送一次地址，避免同会话并发突发争锁与重复堆积。
+#[derive(Clone)]
+pub(super) struct SessionWake {
+    wake: CommandWake,
+    addr: SocketAddr,
+    queued: Arc<AtomicBool>,
+}
+
+impl SessionWake {
+    pub(super) fn new(wake: CommandWake, addr: SocketAddr) -> Self {
+        Self { wake, addr, queued: Arc::new(AtomicBool::new(false)) }
+    }
+
+    #[inline]
+    pub(super) fn trigger(&self) {
+        if !self.queued.load(Ordering::Acquire) && !self.queued.swap(true, Ordering::AcqRel) {
+            self.wake.push(self.addr);
+        }
+    }
+
+    #[inline]
+    pub(super) fn arm_flag(&self) -> Arc<AtomicBool> {
+        self.queued.clone()
+    }
 }
 
 impl CommandWake {
@@ -25,7 +52,7 @@ impl CommandWake {
     }
 
     #[inline]
-    pub(super) fn wake(&self, addr: SocketAddr) {
+    pub(super) fn push(&self, addr: SocketAddr) {
         self.addrs.lock().expect("wake lock poisoned").push(addr);
         self.notify.notify_one();
     }
@@ -33,10 +60,18 @@ impl CommandWake {
     pub(super) fn take_into(&self, out: &mut Vec<SocketAddr>) {
         let mut guard = self.addrs.lock().expect("wake lock poisoned");
         out.append(&mut guard);
+        if guard.capacity() > 64 {
+            guard.shrink_to(64);
+        }
     }
 
     pub(super) async fn notified(&self) {
         self.notify.notified().await;
+    }
+
+    #[cfg(test)]
+    pub(super) fn queued_len(&self) -> usize {
+        self.addrs.lock().expect("wake lock poisoned").len()
     }
 }
 
@@ -46,7 +81,7 @@ pub struct KcpSender {
     pub(super) channel: Sender<SendCommand>,
     pub(super) lifecycle: Arc<Lifecycle>,
     pub(super) mss: usize,
-    pub(super) wake: Option<(CommandWake, SocketAddr)>,
+    pub(super) wake: Option<SessionWake>,
 }
 
 impl KcpSender {
@@ -91,8 +126,8 @@ impl KcpSender {
 
     #[inline]
     fn notify_wake(&self) {
-        if let Some((wake, addr)) = &self.wake {
-            wake.wake(*addr);
+        if let Some(wake) = &self.wake {
+            wake.trigger();
         }
     }
 
@@ -382,6 +417,7 @@ mod tests {
             close_tx,
             local_addr: addr,
             lifecycle: lifecycle.clone(),
+            timer_wakeups: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
         for id in 0..1000 {
             let (session, _) = client(id);
@@ -426,5 +462,48 @@ mod tests {
             assert!(previous.upgrade().is_none(), "closed instance retained historical state");
             assert!(clients.is_empty());
         }
+    }
+
+    #[test]
+    fn command_wake_deduplicates_concurrent_bursts_and_never_loses_wakeups() {
+        use std::sync::Barrier;
+
+        let wake = CommandWake::new();
+        let addr: SocketAddr = "127.0.0.1:4242".parse().unwrap();
+        let session_wake = SessionWake::new(wake.clone(), addr);
+        let flag = session_wake.arm_flag();
+
+        // 4 个发送线程并发向同一会话触发 10000 次突发唤醒，队列中只应存在 1 条去重记录。
+        let barrier = Arc::new(Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let sw = session_wake.clone();
+                let b = barrier.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    for _ in 0..10_000 {
+                        sw.trigger();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(wake.queued_len(), 1);
+
+        let mut drained = Vec::new();
+        wake.take_into(&mut drained);
+        assert_eq!(drained, vec![addr]);
+        assert_eq!(wake.queued_len(), 0);
+
+        // 消费前清标志，随后再次突发仍必须能重新入队，保证不丢唤醒。
+        flag.store(false, Ordering::Release);
+        session_wake.trigger();
+        session_wake.trigger();
+        assert_eq!(wake.queued_len(), 1);
+        drained.clear();
+        wake.take_into(&mut drained);
+        assert_eq!(drained, vec![addr]);
     }
 }
