@@ -97,6 +97,18 @@ impl KcpSender {
         }
     }
 
+    /// 接管独立载荷缓冲区并等待有界队列空间入队（零拷贝路径，避免为调用方已持有的 `Vec<u8>` 再次分配拷贝）。
+    pub fn send_owned(
+        &self,
+        data: Vec<u8>,
+    ) -> impl Future<Output = KcpResult<()>> + Send + 'static + use<> {
+        let request = self.prepare_owned(data);
+        async move {
+            let (sender, data) = request?;
+            sender.enqueue(SendCommand::Data(data)).await
+        }
+    }
+
     /// 尝试入队；队满或连接终止时明确报错（先预留槽位再复制载荷，满队拒绝零载荷分配）。
     pub fn try_send(&self, data: &[u8]) -> KcpResult<()> {
         self.lifecycle.with_open(|| ())?;
@@ -108,6 +120,25 @@ impl KcpSender {
         self.lifecycle.with_open(|| permit.send(SendCommand::Data(data.to_vec())))?;
         self.notify_wake();
         Ok(())
+    }
+
+    /// 接管独立载荷缓冲区并尝试非阻塞入队；先校验长度并 `try_reserve()` 预留槽位再提交，零载荷拷贝。
+    pub fn try_send_owned(&self, data: Vec<u8>) -> KcpResult<()> {
+        self.lifecycle.with_open(|| ())?;
+        Kcp::validate_send_size(data.len(), self.mss, false)?;
+        let permit = self
+            .channel
+            .try_reserve()
+            .map_err(|e| KcpError::IoError(format!("stream try send err:{e}")))?;
+        self.lifecycle.with_open(|| permit.send(SendCommand::Data(data)))?;
+        self.notify_wake();
+        Ok(())
+    }
+
+    /// 查询当前连接单条消息允许的最大字节数（`255 * mss`）。
+    #[inline]
+    pub fn max_message_size(&self) -> usize {
+        self.mss * u8::MAX as usize
     }
 
     /// 等待屏障前成功入队的数据获得 KCP 确认，并输出待发 ACK/窗口通告。
@@ -122,6 +153,12 @@ impl KcpSender {
         self.lifecycle.with_open(|| ())?;
         Kcp::validate_send_size(data.len(), self.mss, false)?;
         Ok((self.clone(), data.to_vec()))
+    }
+
+    fn prepare_owned(&self, data: Vec<u8>) -> KcpResult<(Self, Vec<u8>)> {
+        self.lifecycle.with_open(|| ())?;
+        Kcp::validate_send_size(data.len(), self.mss, false)?;
+        Ok((self.clone(), data))
     }
 
     #[inline]
@@ -165,6 +202,29 @@ impl KcpListenerSender {
             let (sender, data) = request?;
             sender.enqueue(SendCommand::Data(data)).await
         }
+    }
+
+    /// 调用时捕获当前会话并接管独立载荷缓冲区入队（零拷贝路径）。
+    pub fn send_owned_to(
+        &self,
+        data: Vec<u8>,
+        addr: SocketAddr,
+    ) -> impl Future<Output = KcpResult<()>> + Send + 'static + use<> {
+        let request = self.target(addr).and_then(|sender| sender.prepare_owned(data));
+        async move {
+            let (sender, data) = request?;
+            sender.enqueue(SendCommand::Data(data)).await
+        }
+    }
+
+    /// 尝试向当前已有会话非阻塞发送数据（先预留槽位再复制载荷，满队拒绝零载荷分配）。
+    pub fn try_send_to(&self, data: &[u8], addr: SocketAddr) -> KcpResult<()> {
+        self.target(addr)?.try_send(data)
+    }
+
+    /// 尝试向当前已有会话非阻塞发送独立载荷缓冲区（先校验长度并 `try_reserve()` 预留槽位再提交）。
+    pub fn try_send_owned_to(&self, data: Vec<u8>, addr: SocketAddr) -> KcpResult<()> {
+        self.target(addr)?.try_send_owned(data)
     }
 
     /// 调用时绑定当前会话的确认屏障，期限及成功语义与 [`KcpSender::drain`] 相同。
@@ -416,6 +476,8 @@ mod tests {
             recv_rx,
             close_tx,
             local_addr: addr,
+            mss: 1376,
+            session_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             lifecycle: lifecycle.clone(),
             timer_wakeups: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };

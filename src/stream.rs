@@ -8,7 +8,7 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use dashmap::DashMap;
@@ -449,11 +449,42 @@ impl Default for StreamConfig {
     }
 }
 
+impl StreamConfig {
+    /// 设置后台更新间隔（必须非零）。
+    #[must_use]
+    pub fn with_update_interval(mut self, interval: Duration) -> Self {
+        self.update_interval = interval;
+        self
+    }
+
+    /// 设置客户端底层 UDP 输出超时时间。
+    #[must_use]
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    /// 设置监听器最多同时保留的会话数（必须非零）。
+    #[must_use]
+    pub fn with_max_sessions(mut self, max_sessions: usize) -> Self {
+        self.max_sessions = max_sessions;
+        self
+    }
+
+    /// 设置监听器空闲会话回收超时（对应 `session_idle_timeout`，必须非零）。
+    #[must_use]
+    pub fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.session_idle_timeout = timeout;
+        self
+    }
+}
+
 /// KCP客户端流，提供类似TCP的连接和数据传输接口
 pub struct KcpStream {
     main_handle: JoinHandle<()>,
     data_sender: KcpSender,
     data_receiver: Receiver<Vec<u8>>,
+    local: SocketAddr,
     remote: SocketAddr,
     diagnostics: Diagnostics,
     #[cfg(test)]
@@ -507,6 +538,7 @@ impl KcpStream {
 
         let local = if remote.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
         let socket = UdpSocket::bind(local).await?;
+        let local_addr = socket.local_addr()?;
         socket.connect(remote).await?;
 
         let (data_tx, data_rx) = mpsc::channel::<SendCommand>(CHANNEL_SIZE);
@@ -533,6 +565,7 @@ impl KcpStream {
             main_handle,
             data_sender: KcpSender { channel: data_tx, lifecycle, mss, wake: None },
             data_receiver: recv_rx,
+            local: local_addr,
             remote,
             diagnostics,
             #[cfg(test)]
@@ -552,6 +585,12 @@ impl KcpStream {
     pub async fn send(&mut self, data: &[u8]) -> KcpResult<()> {
         self.ensure_connected()?;
         self.data_sender.send(data).await
+    }
+
+    /// 接管独立载荷缓冲区发送（零拷贝路径，避免对调用方已持有的 `Vec<u8>` 再次拷贝）。
+    pub async fn send_owned(&mut self, data: Vec<u8>) -> KcpResult<()> {
+        self.ensure_connected()?;
+        self.data_sender.send_owned(data).await
     }
 
     /// 等待此前成功入队的数据获得 KCP 确认，并输出当前待发 ACK 与窗口通告。
@@ -575,6 +614,12 @@ impl KcpStream {
     pub fn try_send(&mut self, data: &[u8]) -> KcpResult<()> {
         self.ensure_connected()?;
         self.data_sender.try_send(data)
+    }
+
+    /// 尝试发送独立载荷缓冲区（非阻塞、零拷贝路径；先校验长度并预留槽位再提交）。
+    pub fn try_send_owned(&mut self, data: Vec<u8>) -> KcpResult<()> {
+        self.ensure_connected()?;
+        self.data_sender.try_send_owned(data)
     }
 
     /// 尝试接收数据（非阻塞）
@@ -603,9 +648,20 @@ impl KcpStream {
         self.diagnostics.get()
     }
 
+    /// 获取本地绑定的 UDP 地址。
+    pub fn local_addr(&self) -> KcpResult<SocketAddr> {
+        Ok(self.local)
+    }
+
     /// 获取远程地址
     pub fn remote_addr(&self) -> SocketAddr {
         self.remote
+    }
+
+    /// 查询当前连接单条消息允许的最大字节数（`255 * (mtu - 24)`）。
+    #[inline]
+    pub fn max_message_size(&self) -> usize {
+        self.data_sender.max_message_size()
     }
 
     /// 关闭连接，丢弃待发送及未读取数据；不会等待对端确认。
@@ -657,6 +713,7 @@ struct ListenerSession {
 struct ListenerLoop {
     clients: Arc<DashMap<SocketAddr, Clinet>>,
     sessions: HashMap<SocketAddr, ListenerSession>,
+    session_count: Arc<AtomicUsize>,
     readable_queue: VecDeque<SocketAddr>,
     schedule: BinaryHeap<Reverse<(u64, u64, u64, SocketAddr)>>,
     lifecycle: Arc<Lifecycle>,
@@ -747,6 +804,7 @@ impl ListenerLoop {
         if let Some(s) = self.sessions.remove(&addr) {
             s.lifecycle.close();
             self.clients.remove_if(&addr, |_, c| c.id == s.id);
+            self.session_count.store(self.sessions.len(), Ordering::Release);
         }
     }
 
@@ -799,6 +857,7 @@ impl ListenerLoop {
                 sched_due: None,
             },
         );
+        self.session_count.store(self.sessions.len(), Ordering::Release);
         true
     }
 
@@ -926,14 +985,15 @@ impl ListenerLoop {
         recv_tx: Sender<ReceivedMessage>,
         mut close_rx: Receiver<CloseRequest>,
     ) {
-        struct Cleanup(Arc<DashMap<SocketAddr, Clinet>>);
+        struct Cleanup(Arc<DashMap<SocketAddr, Clinet>>, Arc<AtomicUsize>);
         impl Drop for Cleanup {
             fn drop(&mut self) {
                 self.0.clear();
+                self.1.store(0, Ordering::Release);
             }
         }
         let _stopped = StopGuard(self.lifecycle.clone());
-        let _cleanup = Cleanup(self.clients.clone());
+        let _cleanup = Cleanup(self.clients.clone(), self.session_count.clone());
         let wake = self.wake.clone();
         let timer = sleep_until(Instant::now());
         tokio::pin!(timer);
@@ -956,11 +1016,13 @@ impl ListenerLoop {
                 Some(req) = close_rx.recv() => {
                     let addr = req.addr;
                     let target = req.target;
-                    if finish_close(&self.clients, &_stopped.0, req)
-                        && self.sessions.get(&addr).is_some_and(|s| s.id == target)
-                    {
+                    // 先从本地会话表移除并发布原子计数，再通过 finish_close 唤醒调用方，
+                    // 确保 close_session().await 返回时名额与 session_count() 已对所有线程可见。
+                    if self.sessions.get(&addr).is_some_and(|s| s.id == target) {
                         self.sessions.remove(&addr);
+                        self.session_count.store(self.sessions.len(), Ordering::Release);
                     }
+                    finish_close(&self.clients, &_stopped.0, req);
                 }
                 permit = recv_tx.reserve(), if has_readable => {
                     let Ok(permit) = permit else { return };
@@ -1081,6 +1143,8 @@ pub struct KcpListener {
     recv_rx: Receiver<ReceivedMessage>,
     close_tx: Sender<CloseRequest>,
     local_addr: SocketAddr,
+    mss: usize,
+    session_count: Arc<AtomicUsize>,
     lifecycle: Arc<Lifecycle>,
     #[cfg(test)]
     timer_wakeups: Arc<std::sync::atomic::AtomicU64>,
@@ -1123,6 +1187,7 @@ impl KcpListener {
         let local_addr = socket.local_addr()?;
 
         let clients: Arc<DashMap<SocketAddr, Clinet>> = Arc::new(DashMap::new());
+        let session_count = Arc::new(AtomicUsize::new(0));
         let lifecycle = Lifecycle::new();
         let (recv_tx, recv_rx) = mpsc::channel::<ReceivedMessage>(CHANNEL_SIZE);
         let (close_tx, close_rx) = mpsc::channel::<CloseRequest>(CHANNEL_SIZE);
@@ -1132,6 +1197,7 @@ impl KcpListener {
         let driver = ListenerLoop {
             clients: clients.clone(),
             sessions: HashMap::new(),
+            session_count: session_count.clone(),
             readable_queue: VecDeque::new(),
             schedule: BinaryHeap::new(),
             lifecycle: lifecycle.clone(),
@@ -1153,6 +1219,8 @@ impl KcpListener {
             recv_rx,
             close_tx,
             local_addr,
+            mss,
+            session_count,
             lifecycle,
             #[cfg(test)]
             timer_wakeups,
@@ -1162,6 +1230,18 @@ impl KcpListener {
     /// 获取监听器实际绑定的本地地址
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// 查询当前监听器配置下单条消息允许的最大字节数（`255 * (mtu - 24)`）。
+    #[inline]
+    pub fn max_message_size(&self) -> usize {
+        self.mss * u8::MAX as usize
+    }
+
+    /// 无锁查询监听器当前活跃会话数快照，不阻塞后台数据面或会话映射锁。
+    #[inline]
+    pub fn session_count(&self) -> usize {
+        self.session_count.load(Ordering::Acquire)
     }
 
     /// 立即读取指定地址当前会话的完整采样；监听器关闭、会话不存在或查询竞争时返回错误。
@@ -1184,6 +1264,7 @@ impl KcpListener {
         self.lifecycle.close();
         self.main_handle.abort();
         self.clients.clear();
+        self.session_count.store(0, Ordering::Release);
         self.recv_rx.close();
         Ok(())
     }
@@ -1209,6 +1290,24 @@ impl KcpListener {
     pub async fn send_to(&mut self, data: &[u8], addr: SocketAddr) -> KcpResult<()> {
         self.ensure_open()?;
         self.sender().send_to(data, addr).await
+    }
+
+    /// 接管独立载荷缓冲区并发送到指定已连接对端（零拷贝路径）。
+    pub async fn send_owned_to(&mut self, data: Vec<u8>, addr: SocketAddr) -> KcpResult<()> {
+        self.ensure_open()?;
+        self.sender().send_owned_to(data, addr).await
+    }
+
+    /// 尝试向指定已连接对端非阻塞发送数据（先预留槽位再复制载荷，满队拒绝零载荷分配）。
+    pub fn try_send_to(&mut self, data: &[u8], addr: SocketAddr) -> KcpResult<()> {
+        self.ensure_open()?;
+        self.sender().try_send_to(data, addr)
+    }
+
+    /// 尝试向指定已连接对端非阻塞发送独立载荷缓冲区（先校验长度并预留槽位再提交）。
+    pub fn try_send_owned_to(&mut self, data: Vec<u8>, addr: SocketAddr) -> KcpResult<()> {
+        self.ensure_open()?;
+        self.sender().try_send_owned_to(data, addr)
     }
 
     /// 等待指定会话此前入队的数据获得 KCP 确认，并输出当前待发 ACK 与窗口通告。

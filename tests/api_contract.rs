@@ -432,3 +432,122 @@ fn window_config_applied() {
     assert_eq!(kcp.snd_wnd, 256);
     assert_eq!(kcp.rcv_wnd, 512);
 }
+
+// ===== 根重导出、Config Builder、send_owned 零拷贝与 Error 判定 =====
+
+/// 根路径直接重导出 `Kcp` 与 `KcpErrorKind`，且与原路径完全等价
+#[test]
+fn root_reexports_match_original_paths() {
+    let kcp: kcp_ovo::Kcp = kcp_ovo::Kcp::new(42, kcp_ovo::KcpConfig::fast_mode()).unwrap();
+    let _: Kcp = kcp;
+    let kind: kcp_ovo::KcpErrorKind = KcpError::TimedOut.kind();
+    assert_eq!(kind, KcpErrorKind::TimedOut);
+}
+
+/// `KcpConfig` 链式 Builder 方法可逐项定制且与结构体字段等价
+#[test]
+fn kcp_config_builder_and_max_message_size() {
+    let cfg = KcpConfig::default()
+        .with_mtu(1200)
+        .with_interval(15)
+        .with_nodelay(true)
+        .with_fastresend(3)
+        .with_nocwnd(true)
+        .with_wnd(128, 256)
+        .with_stream_mode(false);
+    assert_eq!(cfg.mtu, 1200);
+    assert_eq!(cfg.interval, 15);
+    assert!(cfg.nodelay);
+    assert_eq!(cfg.fastresend, 3);
+    assert!(cfg.nocwnd);
+    assert_eq!((cfg.snd_wnd, cfg.rcv_wnd), (128, 256));
+    assert!(!cfg.stream_mode);
+    assert_eq!(cfg.max_message_size(), Some((1200 - 24) * 255));
+
+    assert_eq!(cfg.clone().with_stream_mode(true).max_message_size(), None);
+    assert_eq!(cfg.clone().with_mtu(24).max_message_size(), None);
+    assert_eq!(cfg.clone().with_mtu(0).max_message_size(), None);
+    assert_eq!(cfg.with_mtu(25).max_message_size(), Some(255));
+}
+
+/// 底层 `Kcp::send_owned` 在消息模式单段路径下零拷贝移交原缓冲区，多段/流模式/超限语义与 `send` 一致
+#[test]
+fn kcp_send_owned_moves_single_segment_and_validates_bounds() {
+    let mut kcp = Kcp::new(1, KcpConfig::fast_mode().with_mtu(1200)).unwrap();
+    let owned = vec![0xABu8; 512];
+    let original_ptr = owned.as_ptr();
+    assert_eq!(kcp.send_owned(owned).unwrap(), 512);
+    assert_eq!(kcp.nsnd_que, 1);
+    assert_eq!(kcp.snd_queue.front().unwrap().kcp_packet.data.as_ptr(), original_ptr);
+
+    // 多段消息正确分片并递减 frg
+    let multi = vec![0xCDu8; kcp.mss as usize * 2 + 17];
+    assert_eq!(kcp.send_owned(multi).unwrap(), kcp.mss as usize * 2 + 17);
+    assert_eq!(kcp.nsnd_que, 4);
+
+    // 超过单条消息上限的载荷被拒绝且不污染队列
+    let max_size = KcpConfig::fast_mode().with_mtu(1200).max_message_size().unwrap();
+    let err = kcp.send_owned(vec![0u8; max_size + 1]).unwrap_err();
+    assert!(err.is_invalid_config());
+    assert_eq!(kcp.nsnd_que, 4);
+
+    // 空载荷合法返回 0 且不入队
+    assert_eq!(kcp.send_owned(Vec::new()).unwrap(), 0);
+    assert_eq!(kcp.nsnd_que, 4);
+
+    // 流模式不设 255 分片上限
+    let mut stream_kcp = Kcp::new(1, KcpConfig::stream_mode().with_mtu(128)).unwrap();
+    let large = vec![0x55u8; stream_kcp.mss as usize * 260];
+    assert_eq!(stream_kcp.send_owned(large).unwrap(), stream_kcp.mss as usize * 260);
+    assert_eq!(stream_kcp.nsnd_que, 260);
+}
+
+/// `KcpError` 判定辅助方法与各变体语义保持一致
+#[test]
+fn error_helper_predicates_match_variants() {
+    assert!(KcpError::TimedOut.is_timeout());
+    assert!(KcpError::TimedOut.is_retryable());
+    assert!(!KcpError::TimedOut.is_disconnected());
+    assert!(!KcpError::TimedOut.is_invalid_config());
+
+    let cfg_err = KcpError::InvalidConfig("bad mtu".into());
+    assert!(cfg_err.is_invalid_config());
+    assert!(!cfg_err.is_retryable());
+    assert!(!cfg_err.is_disconnected());
+    assert!(!cfg_err.is_timeout());
+
+    assert!(KcpError::QueueEmpty.is_retryable());
+    assert!(KcpError::IncompleteData(IncompleteDataType::PayloadWaitForFrg).is_retryable());
+    assert!(!KcpError::IncompleteData(IncompleteDataType::Header).is_retryable());
+    assert!(!KcpError::IncompleteData(IncompleteDataType::PayloadErr).is_retryable());
+
+    for msg in [
+        "Not connected",
+        "stream worker stopped",
+        "listener worker stopped",
+        "stream closed",
+        "listener closed",
+        "Listener closed",
+        "session unavailable",
+        "Connection lost due to too many retransmissions",
+    ] {
+        let err = KcpError::IoError(msg.into());
+        assert!(err.is_disconnected(), "应将 `{msg}` 判定为断开");
+        assert!(!err.is_retryable(), "断开错误 `{msg}` 不应判定为可重试");
+    }
+
+    for msg in [
+        "stream try send err:no available capacity",
+        "stream try recv err:receiving on an empty channel",
+        "diagnostics unavailable: try_lock failed because the operation would block",
+    ] {
+        let err = KcpError::IoError(msg.into());
+        assert!(err.is_retryable(), "瞬态错误 `{msg}` 应判定为可重试");
+        assert!(!err.is_disconnected(), "瞬态错误 `{msg}` 不应判定为断开");
+    }
+
+    let timeout_io = KcpError::IoError("UDP output timed out".into());
+    assert!(timeout_io.is_timeout());
+    assert!(timeout_io.is_retryable());
+    assert!(!timeout_io.is_disconnected());
+}
