@@ -77,10 +77,11 @@ Stream 的发送接口成功表示数据已进入本地队列，并非对端已�
 
 </details>
 
-### 独立任务发送
+### 独立任务发送与零拷贝入口
 
-`stream.sender()` 返回可克隆的 `KcpSender`，提供 `send`、`try_send` 和 `drain`；
-`listener.sender()` 返回 `KcpListenerSender`，提供 `send_to` 与 `drain_to`，只发送到已有会话。
+`stream.sender()` 返回可克隆的 `KcpSender`，提供 `send`、`send_owned`、`try_send`、`try_send_owned`、`max_message_size` 和 `drain`；
+`listener.sender()` 返回 `KcpListenerSender`，提供 `send_to`、`send_owned_to`、`try_send_to`、`try_send_owned_to` 与 `drain_to`，只发送到已有会话。
+当应用已持有 `Vec<u8>` 时，使用 `send_owned*` / `try_send_owned*`（底层亦提供 `Kcp::send_owned`）可直接移交所有权，避免额外载荷拷贝；常用类型已重导出至根路径（如 `use kcp_ovo::{Kcp, KcpConfig, KcpStream, KcpListener};`），原路径完全保留兼容。
 接收与关闭仍由原对象负责，发送句柄可独立移入任务，不需要应用增加命令转发队列。
 运行 `cargo run --example sender-handles` 可验证客户端和服务端的独立收发任务。
 
@@ -201,7 +202,14 @@ let config = KcpConfig::stream_mode();
 // nocwnd=true 时拥塞窗口不参与调节，32 段的默认窗口就是吞吐硬上限
 let config = KcpConfig::fast_mode_with_wnd(512, 512);
 
-// 自定义配置
+// 链式 Builder 配置与单条消息上限查询
+let config = KcpConfig::fast_mode()
+    .with_mtu(1200)
+    .with_wnd(128, 256)
+    .with_fastresend(2);
+let max_msg = config.max_message_size(); // Some((1200 - 24) * 255)
+
+// 结构体字面量自定义配置（所有字段保持公开兼容）
 let config = KcpConfig {
     mtu: 1400,           // 最大传输单元
     interval: 20,        // 内部更新间隔(ms)
