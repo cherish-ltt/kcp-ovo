@@ -62,16 +62,16 @@ impl KcpSender {
         }
     }
 
-    /// 尝试入队；队满或连接终止时明确报错。
+    /// 尝试入队；队满或连接终止时明确报错（先预留槽位再复制载荷，满队拒绝零载荷分配）。
     pub fn try_send(&self, data: &[u8]) -> KcpResult<()> {
-        let (sender, data) = self.prepare(data)?;
-        sender.lifecycle.with_open(|| {
-            sender
-                .channel
-                .try_send(SendCommand::Data(data))
-                .map_err(|e| KcpError::IoError(format!("stream try send err:{e}")))
-        })??;
-        sender.notify_wake();
+        self.lifecycle.with_open(|| ())?;
+        Kcp::validate_send_size(data.len(), self.mss, false)?;
+        let permit = self
+            .channel
+            .try_reserve()
+            .map_err(|e| KcpError::IoError(format!("stream try send err:{e}")))?;
+        self.lifecycle.with_open(|| permit.send(SendCommand::Data(data.to_vec())))?;
+        self.notify_wake();
         Ok(())
     }
 

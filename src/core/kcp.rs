@@ -154,6 +154,100 @@ impl AckSet {
             }
         }
     }
+
+    #[inline]
+    fn shrink_stage1(&mut self) {
+        if self.overflow.is_empty() && self.overflow.capacity() > 16 {
+            self.overflow.shrink_to(16);
+        }
+    }
+
+    #[inline]
+    fn shrink_to_zero(&mut self) {
+        if self.overflow.is_empty() && self.overflow.capacity() > 0 {
+            self.overflow.shrink_to_fit();
+        }
+    }
+}
+
+const BUF_POOL_MAX_COUNT: usize = 64;
+const BUF_POOL_SLACK: usize = 64;
+const BUF_POOL_MAX_BYTES: usize = 128 * 1024;
+const IDLE_SHRINK_STAGE2_MS: u64 = 1000;
+
+/// 连接内双上限有界段载荷复用池（同时受条目数与总字节容量封顶约束）。
+struct PayloadPool {
+    bufs: Vec<Vec<u8>>,
+    total_cap: usize,
+}
+
+impl PayloadPool {
+    #[inline]
+    fn new() -> Self {
+        Self { bufs: Vec::new(), total_cap: 0 }
+    }
+
+    #[inline]
+    fn min_pooled_cap(mss: usize) -> usize {
+        (mss / 2).max(1)
+    }
+
+    #[inline]
+    fn max_single_cap(mss: usize) -> usize {
+        mss.saturating_add(BUF_POOL_SLACK)
+    }
+
+    #[inline]
+    fn max_total_bytes(mss: usize) -> usize {
+        BUF_POOL_MAX_BYTES.min(BUF_POOL_MAX_COUNT.saturating_mul(Self::max_single_cap(mss)))
+    }
+
+    #[inline]
+    fn recycle(&mut self, mut buf: Vec<u8>, mss: usize) {
+        let cap = buf.capacity();
+        if cap < Self::min_pooled_cap(mss)
+            || cap > Self::max_single_cap(mss)
+            || self.bufs.len() >= BUF_POOL_MAX_COUNT
+        {
+            return;
+        }
+        if self.total_cap.saturating_add(cap) > Self::max_total_bytes(mss) {
+            return;
+        }
+        buf.clear();
+        self.total_cap += cap;
+        self.bufs.push(buf);
+    }
+
+    #[inline]
+    fn take_copy(&mut self, src: &[u8], mss: usize) -> Vec<u8> {
+        if src.is_empty() {
+            return Vec::new();
+        }
+        if src.len() < Self::min_pooled_cap(mss) {
+            return src.to_vec();
+        }
+        let mut buf = match self.bufs.pop() {
+            Some(mut b) => {
+                self.total_cap = self.total_cap.saturating_sub(b.capacity());
+                if b.capacity() < src.len() {
+                    b.reserve(src.len());
+                }
+                b
+            },
+            None => Vec::with_capacity(src.len()),
+        };
+        buf.extend_from_slice(src);
+        buf
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_and_shrink(&mut self) {
+        self.bufs.clear();
+        self.bufs.shrink_to_fit();
+        self.total_cap = 0;
+    }
 }
 
 /// 可复用的在位输出 Future 槽，消除每包 `Box::pin` 堆分配。
@@ -428,12 +522,15 @@ pub struct Kcp {
     acklist: Vec<(u32, u32)>,
     ack_head: usize,
     acknowledged: AckSet,
+    buf_pool: PayloadPool,
     min_resendts_lb: Option<u64>,
     resend_exact: bool,
     has_unsent: bool,
     first_unsent: usize,
     max_xmit: u32,
     max_fastack: u32,
+    idle_since: Option<u64>,
+    idle_stage: u8,
     idle_ticks: u8,
     pub fastresend: i32,
     /// 单段最大快速重传次数上限：`<= 0`（默认 `0`）表示不限制，正数仅限制快速重传且不限制超时 RTO。
@@ -505,12 +602,15 @@ impl Kcp {
             acklist: Vec::new(),
             ack_head: 0,
             acknowledged: AckSet::new(),
+            buf_pool: PayloadPool::new(),
             min_resendts_lb: None,
             resend_exact: true,
             has_unsent: false,
             first_unsent: 0,
             max_xmit: 0,
             max_fastack: 0,
+            idle_since: None,
+            idle_stage: 0,
             idle_ticks: 0,
             fastresend: config.fastresend,
             fastlimit: 0,
@@ -662,12 +762,12 @@ impl Kcp {
             header.frg = frg;
             header.sn = self.snd_nxt;
             header.len = chunk.len() as u32;
-            self.snd_queue
-                .inner
-                .push_back(Segment::new(KcpPacket::new_with_data(header, chunk.to_vec())));
+            let payload = self.buf_pool.take_copy(chunk, mss);
+            self.snd_queue.inner.push_back(Segment::new(KcpPacket::new_with_data(header, payload)));
             self.snd_nxt = self.snd_nxt.wrapping_add(1);
         }
         self.nsnd_que = self.nsnd_que.saturating_add(count);
+        self.mark_active();
         Ok(len)
     }
 
@@ -695,6 +795,7 @@ impl Kcp {
             self.snd_queue.inner.push_back(Segment::new(KcpPacket::new_with_data(header, data)));
             self.snd_nxt = self.snd_nxt.wrapping_add(1);
             self.nsnd_que = self.nsnd_que.saturating_add(1);
+            self.mark_active();
             return Ok(len);
         }
         self.send(&data)
@@ -740,6 +841,7 @@ impl Kcp {
 
     /// 读取下一条完整消息（流模式下合并所有可用分片）
     pub fn recv(&mut self) -> KcpResult<Vec<u8>> {
+        let mss = self.mss as usize;
         let peeksize = match self.peeksize() {
             Err(KcpError::IncompleteData(IncompleteDataType::PayloadErr)) => {
                 let mut expected = self.rcv_queue.front().unwrap().kcp_packet.header.frg;
@@ -747,7 +849,9 @@ impl Kcp {
                     if seg.kcp_packet.header.frg != expected {
                         break;
                     }
-                    self.rcv_queue.inner.pop_front();
+                    if let Some(dropped) = self.rcv_queue.inner.pop_front() {
+                        self.buf_pool.recycle(dropped.kcp_packet.data, mss);
+                    }
                     self.nrcv_que -= 1;
                     if expected == u8::MAX {
                         break;
@@ -755,6 +859,7 @@ impl Kcp {
                     expected = expected.saturating_sub(1);
                 }
                 self.move_rcv_buf_and_probe();
+                self.mark_active();
                 return Err(KcpError::IncompleteData(IncompleteDataType::PayloadErr));
             },
             result => result?,
@@ -767,15 +872,18 @@ impl Kcp {
         } else {
             let mut buf = Vec::with_capacity(peeksize);
             while let Some(seg) = self.rcv_queue.inner.pop_front() {
+                let is_last = !self.stream_mode && seg.kcp_packet.header.frg == 0;
                 buf.extend_from_slice(&seg.kcp_packet.data);
+                self.buf_pool.recycle(seg.kcp_packet.data, mss);
                 self.nrcv_que -= 1;
-                if !self.stream_mode && seg.kcp_packet.header.frg == 0 {
+                if is_last {
                     break;
                 }
             }
             buf
         };
         self.move_rcv_buf_and_probe();
+        self.mark_active();
         if !self.stream_mode && data.len() != peeksize {
             return Err(KcpError::IncompleteData(IncompleteDataType::PayloadErr));
         }
@@ -841,9 +949,9 @@ impl Kcp {
             KcpCmd::Push => {
                 if timediff_u32(header.sn, self.rcv_nxt.wrapping_add(self.rcv_wnd as u32)) < 0 {
                     self.acklist.push((header.sn, header.ts));
+                    self.mark_active();
                     let diff = timediff_u32(header.sn, self.rcv_nxt);
                     if diff >= 0 {
-                        let make = || Segment::new(KcpPacket::new_with_data(header, buf.to_vec()));
                         if diff == 0
                             && self.nrcv_que < self.rcv_wnd as usize
                             && self
@@ -851,11 +959,14 @@ impl Kcp {
                                 .front()
                                 .is_none_or(|s| s.kcp_packet.header.sn != header.sn)
                         {
-                            self.rcv_queue.inner.push_back(make());
+                            let payload = self.buf_pool.take_copy(buf, self.mss as usize);
+                            self.rcv_queue
+                                .inner
+                                .push_back(Segment::new(KcpPacket::new_with_data(header, payload)));
                             self.nrcv_que += 1;
                             self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
                         } else {
-                            self.insert_rcv_buf(header.sn, |_| make());
+                            self.insert_rcv_buf_payload(header, buf);
                         }
                         self.move_rcv_buf_to_queue();
                     }
@@ -902,6 +1013,7 @@ impl Kcp {
 
     fn parse_una(&mut self, una: u32) {
         let mut popped = 0usize;
+        let mss = self.mss as usize;
         while let Some(seg) = self.snd_buf.front() {
             if timediff_u32(una, seg.kcp_packet.header.sn) <= 0 {
                 break;
@@ -909,7 +1021,8 @@ impl Kcp {
             let sn = seg.kcp_packet.header.sn;
             let resendts = seg.resendts;
             self.acknowledged.remove(sn);
-            self.snd_buf.inner.pop_front();
+            let removed = self.snd_buf.inner.pop_front().unwrap();
+            self.buf_pool.recycle(removed.kcp_packet.data, mss);
             self.nsnd_buf -= 1;
             popped += 1;
             if self.min_resendts_lb == Some(resendts) {
@@ -997,40 +1110,62 @@ impl Kcp {
         }
     }
 
+    /// 在严格递增（32 位回绕序）的双切片环形队列中二分定位插入点；命中重复序号返回 `None`。
     #[inline]
-    fn insert_rcv_buf(&mut self, sn: u32, make: impl FnOnce(u32) -> Segment) {
-        if self.nrcv_buf >= self.rcv_wnd as usize {
-            return;
-        }
+    fn find_rcv_buf_insert_pos(&self, sn: u32) -> Option<usize> {
         if let Some(back) = self.rcv_buf.back() {
             let diff = timediff_u32(sn, back.kcp_packet.header.sn);
             if diff == 0 {
-                return;
+                return None;
             }
             if diff > 0 {
-                self.rcv_buf.inner.push_back(make(sn));
-                self.nrcv_buf += 1;
-                return;
+                return Some(self.rcv_buf.len());
             }
         }
-        let mut insert_pos = 0;
-        for (idx, seg) in self.rcv_buf.iter().enumerate().rev() {
-            let diff = timediff_u32(sn, seg.kcp_packet.header.sn);
-            if diff == 0 {
-                return;
+        let (s1, s2) = self.rcv_buf.inner.as_slices();
+        if !s2.is_empty() && timediff_u32(sn, s2[0].kcp_packet.header.sn) >= 0 {
+            let local = s2.partition_point(|seg| timediff_u32(seg.kcp_packet.header.sn, sn) < 0);
+            if local < s2.len() && s2[local].kcp_packet.header.sn == sn {
+                return None;
             }
-            if diff > 0 {
-                insert_pos = idx + 1;
-                break;
+            Some(s1.len() + local)
+        } else {
+            let local = s1.partition_point(|seg| timediff_u32(seg.kcp_packet.header.sn, sn) < 0);
+            if local < s1.len() && s1[local].kcp_packet.header.sn == sn {
+                return None;
             }
+            Some(local)
         }
-        self.rcv_buf.inner.insert(insert_pos, make(sn));
+    }
+
+    #[inline]
+    fn insert_rcv_buf_payload(&mut self, header: KcpPacketHeader, buf: &[u8]) {
+        if self.nrcv_buf >= self.rcv_wnd as usize {
+            return;
+        }
+        let Some(pos) = self.find_rcv_buf_insert_pos(header.sn) else { return };
+        let payload = self.buf_pool.take_copy(buf, self.mss as usize);
+        let seg = Segment::new(KcpPacket::new_with_data(header, payload));
+        if pos == self.rcv_buf.len() {
+            self.rcv_buf.inner.push_back(seg);
+        } else {
+            self.rcv_buf.inner.insert(pos, seg);
+        }
         self.nrcv_buf += 1;
     }
 
     #[cfg(test)]
     fn parse_data(&mut self, newseg: Segment) {
-        self.insert_rcv_buf(newseg.kcp_packet.header.sn, |_| newseg);
+        if self.nrcv_buf >= self.rcv_wnd as usize {
+            return;
+        }
+        let Some(pos) = self.find_rcv_buf_insert_pos(newseg.kcp_packet.header.sn) else { return };
+        if pos == self.rcv_buf.len() {
+            self.rcv_buf.inner.push_back(newseg);
+        } else {
+            self.rcv_buf.inner.insert(pos, newseg);
+        }
+        self.nrcv_buf += 1;
     }
 
     #[inline]
@@ -1181,7 +1316,6 @@ impl Kcp {
         let mut batch = FlushBatch::new(buf, self.mtu as usize);
         let result = self.flush_segments_batched(sink, &mut batch).await;
         batch.buf.clear();
-        self.idle_ticks = 0;
         result
     }
 
@@ -1193,19 +1327,85 @@ impl Kcp {
         }
     }
 
-    /// 空闲周期检查时统一按阶梯收缩已清空且超阈值的内部容器，避免突发间隙反复重分配。
+    #[inline]
+    fn mark_active(&mut self) {
+        if self.idle_since.is_some() {
+            self.mark_active_cold();
+        }
+    }
+
     #[cold]
     #[inline(never)]
-    fn shrink_idle_buffers(&mut self) {
-        self.snd_queue.shrink_if_idle();
-        self.snd_buf.shrink_if_idle();
-        self.rcv_queue.shrink_if_idle();
-        self.rcv_buf.shrink_if_idle();
-        if self.acklist.is_empty() && self.acklist.capacity() > 64 {
-            self.acklist.shrink_to(32);
+    fn mark_active_cold(&mut self) {
+        self.idle_since = None;
+        self.idle_stage = 0;
+        self.idle_ticks = 0;
+    }
+
+    #[inline]
+    fn queues_all_empty(&self) -> bool {
+        self.snd_queue.is_empty()
+            && self.snd_buf.is_empty()
+            && self.rcv_queue.is_empty()
+            && self.rcv_buf.is_empty()
+            && self.ack_head >= self.acklist.len()
+    }
+
+    /// 一阶段空闲缩容：收紧空队列至 16 以缓冲短突发，避免频繁重分配。
+    #[cold]
+    #[inline(never)]
+    fn shrink_idle_buffers_stage1(&mut self) {
+        self.snd_queue.shrink_stage1();
+        self.snd_buf.shrink_stage1();
+        self.rcv_queue.shrink_stage1();
+        self.rcv_buf.shrink_stage1();
+        if self.acklist.is_empty() && self.acklist.capacity() > 16 {
+            self.acklist.shrink_to(16);
         }
-        if self.acknowledged.overflow.is_empty() && self.acknowledged.overflow.capacity() > 64 {
-            self.acknowledged.overflow.shrink_to(32);
+        self.acknowledged.shrink_stage1();
+    }
+
+    /// 二阶段空闲归零缩容：持续空闲后彻底释放空队列、`acklist`、溢出位图与段载荷池。
+    #[cold]
+    #[inline(never)]
+    fn shrink_idle_buffers_to_zero(&mut self) {
+        self.snd_queue.shrink_to_zero();
+        self.snd_buf.shrink_to_zero();
+        self.rcv_queue.shrink_to_zero();
+        self.rcv_buf.shrink_to_zero();
+        if self.acklist.is_empty() && self.acklist.capacity() > 0 {
+            self.acklist.shrink_to_fit();
+        }
+        self.acknowledged.shrink_to_zero();
+        self.buf_pool.clear_and_shrink();
+    }
+
+    /// 基于独立空闲时间期限执行二阶段阶梯缩容，兼容低频唤醒与 Tickless 调度。
+    #[cold]
+    #[inline(never)]
+    fn check_idle_shrink(&mut self, current: u64) {
+        if !self.queues_all_empty() {
+            self.mark_active();
+            return;
+        }
+        if self.idle_stage == 2 {
+            return;
+        }
+        let Some(since) = self.idle_since else {
+            self.idle_since = Some(current);
+            self.idle_ticks = 1;
+            return;
+        };
+        let elapsed = timediff_u64(current, since).max(0) as u64;
+        self.idle_ticks = self.idle_ticks.saturating_add(1);
+        if elapsed >= IDLE_SHRINK_STAGE2_MS {
+            self.shrink_idle_buffers_to_zero();
+            self.idle_stage = 2;
+        } else if self.idle_stage == 0
+            && (elapsed >= self.interval.max(20).saturating_mul(2) || self.idle_ticks >= 2)
+        {
+            self.shrink_idle_buffers_stage1();
+            self.idle_stage = 1;
         }
     }
 
@@ -1392,15 +1592,14 @@ impl Kcp {
                 && self.probe == 0
                 && probe_idle
             {
-                // 连续两个周期刷新均完全空闲后才触发阶梯缩容，避免突发传输间隙反复重分配。
-                if self.idle_ticks < 2 {
-                    self.idle_ticks += 1;
-                    if self.idle_ticks == 2 {
-                        self.shrink_idle_buffers();
-                    }
+                if self.idle_stage < 2 {
+                    self.check_idle_shrink(current);
                 }
                 return false;
             }
+        }
+        if (probe_due || (self.rmt_wnd == 0 && self.probe_wait == 0)) && self.idle_stage < 2 {
+            self.check_idle_shrink(current);
         }
         true
     }
@@ -2680,5 +2879,214 @@ mod tests {
                 assert!(!set.contains(base_una.wrapping_add(offset)));
             }
         }
+    }
+
+    /// 验证 `buf_pool` 严格遵守条目数与总字节双上限、超大 MTU 不膨胀、单段 `recv()` 保持零拷贝移交。
+    #[tokio::test]
+    async fn test_buf_pool_bounds_large_mtu_and_single_segment_zero_copy() {
+        let mut pool = PayloadPool::new();
+        let default_mss = 1376usize;
+        for _ in 0..128 {
+            pool.recycle(Vec::with_capacity(default_mss), default_mss);
+        }
+        assert_eq!(pool.bufs.len(), BUF_POOL_MAX_COUNT);
+        assert!(pool.total_cap <= BUF_POOL_MAX_COUNT * (default_mss + BUF_POOL_SLACK));
+        assert!(pool.total_cap <= BUF_POOL_MAX_BYTES);
+
+        // 超过单块上限或小于半 MSS 的缓冲不得入池。
+        let mut pool_filter = PayloadPool::new();
+        pool_filter.recycle(Vec::with_capacity(default_mss + BUF_POOL_SLACK + 1), default_mss);
+        pool_filter.recycle(Vec::with_capacity(default_mss / 2 - 1), default_mss);
+        assert!(pool_filter.bufs.is_empty());
+        assert_eq!(pool_filter.total_cap, 0);
+
+        // 超大 MTU (65507) 下池体总容量受硬字节上限封顶。
+        let mut large_pool = PayloadPool::new();
+        let large_mss = 65_507 - IKCP_OVERHEAD;
+        for _ in 0..16 {
+            large_pool.recycle(Vec::with_capacity(large_mss), large_mss);
+        }
+        assert!(large_pool.total_cap <= BUF_POOL_MAX_BYTES);
+        assert!(large_pool.bufs.len() <= 2);
+
+        // 多段 recv 回收分片进池，而单段 recv 直接移交原 Vec 所有权指针。
+        let cfg = KcpConfig::fast_mode_with_wnd(128, 128);
+        let mut sender = Kcp::new(7, cfg.clone()).unwrap();
+        let mut receiver = Kcp::new(7, cfg).unwrap();
+        sender.rmt_wnd = 128;
+        sender.peer_seen = true;
+        let wire: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = wire.clone();
+        sender.set_output(move |d| {
+            let s = sink.clone();
+            async move {
+                let n = d.len();
+                s.lock().unwrap().push(d);
+                Ok(n)
+            }
+        });
+        let multi = vec![0x5Au8; 4096];
+        sender.send(&multi).unwrap();
+        sender.flush().await.unwrap();
+        for p in std::mem::take(&mut *wire.lock().unwrap()) {
+            receiver.input(&p).unwrap();
+        }
+        assert_eq!(receiver.recv().unwrap(), multi);
+        assert!(!receiver.buf_pool.bufs.is_empty());
+
+        let single = vec![0x3Cu8; 1024];
+        sender.send(&single).unwrap();
+        sender.flush().await.unwrap();
+        for p in std::mem::take(&mut *wire.lock().unwrap()) {
+            receiver.input(&p).unwrap();
+        }
+        let ptr_before = receiver.rcv_queue.front().unwrap().kcp_packet.data.as_ptr();
+        let got = receiver.recv().unwrap();
+        assert_eq!(got, single);
+        assert_eq!(got.as_ptr(), ptr_before);
+    }
+
+    /// 验证基于空闲时间期限的二阶段归零缩容（含突发后归零与低频零窗 `check()` 唤醒）。
+    #[tokio::test]
+    async fn test_idle_two_stage_shrink_to_zero_and_low_freq_zero_window() {
+        let cfg = KcpConfig::fast_mode_with_wnd(256, 256);
+        let mut sender = Kcp::new(88, cfg.clone()).unwrap();
+        let mut receiver = Kcp::new(88, cfg).unwrap();
+        sender.rmt_wnd = 256;
+        sender.peer_seen = true;
+        receiver.rmt_wnd = 256;
+        receiver.peer_seen = true;
+
+        let up: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let down: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let up_sink = up.clone();
+        sender.set_output(move |d| {
+            let s = up_sink.clone();
+            async move {
+                let n = d.len();
+                s.lock().unwrap().push(d);
+                Ok(n)
+            }
+        });
+        let down_sink = down.clone();
+        receiver.set_output(move |d| {
+            let s = down_sink.clone();
+            async move {
+                let n = d.len();
+                s.lock().unwrap().push(d);
+                Ok(n)
+            }
+        });
+
+        for _ in 0..100 {
+            sender.send(&[0x7Eu8; 1000]).unwrap();
+        }
+        sender.update(100).await.unwrap();
+        let pkts = std::mem::take(&mut *up.lock().unwrap());
+        for p in &pkts[1..] {
+            receiver.input(p).unwrap();
+        }
+        receiver.input(&pkts[0]).unwrap();
+        receiver.update(100).await.unwrap();
+        for _ in 0..100 {
+            assert_eq!(receiver.recv().unwrap().len(), 1000);
+        }
+        for p in std::mem::take(&mut *down.lock().unwrap()) {
+            sender.input(&p).unwrap();
+        }
+        assert!(!sender.buf_pool.bufs.is_empty());
+
+        // 一阶段：短空闲先收紧空队列至短突发缓冲阈值。
+        sender.update(120).await.unwrap();
+        sender.update(160).await.unwrap();
+        assert_eq!(sender.idle_stage, 1);
+        assert!(sender.snd_queue.inner.capacity() <= 32);
+        assert!(sender.snd_buf.inner.capacity() <= 32);
+
+        // 二阶段：持续空闲 >= 1000ms 后彻底归零并清空 buf_pool。
+        sender.update(1120).await.unwrap();
+        assert_eq!(sender.idle_stage, 2);
+        assert_eq!(sender.snd_queue.inner.capacity(), 0);
+        assert_eq!(sender.snd_buf.inner.capacity(), 0);
+        assert_eq!(sender.rcv_queue.inner.capacity(), 0);
+        assert_eq!(sender.rcv_buf.inner.capacity(), 0);
+        assert_eq!(sender.acklist.capacity(), 0);
+        assert_eq!(sender.acknowledged.overflow.capacity(), 0);
+        assert!(sender.buf_pool.bufs.is_empty());
+        assert_eq!(sender.buf_pool.total_cap, 0);
+
+        // 低频零窗场景：纯 check() 驱动仅按 ts_probe 唤醒时，跨过 1000ms 同样触发二阶段归零。
+        for _ in 0..80 {
+            sender.send(&[0x41u8; 1000]).unwrap();
+        }
+        sender.update(2000).await.unwrap();
+        for p in std::mem::take(&mut *up.lock().unwrap()) {
+            receiver.input(&p).unwrap();
+        }
+        receiver.update(2000).await.unwrap();
+        for _ in 0..80 {
+            let _ = receiver.recv().unwrap();
+        }
+        for p in std::mem::take(&mut *down.lock().unwrap()) {
+            sender.input(&p).unwrap();
+        }
+        sender.rmt_wnd = 0;
+        sender.update(2020).await.unwrap();
+        let mut wakeups = 0usize;
+        let mut now = 2020u64;
+        while now < 62_020 {
+            let next = sender.check(now);
+            assert!(next > now);
+            now = next;
+            sender.update(now).await.unwrap();
+            wakeups += 1;
+            if now >= 3100 {
+                assert_eq!(sender.idle_stage, 2);
+                assert_eq!(sender.snd_buf.inner.capacity(), 0);
+                assert!(sender.buf_pool.bufs.is_empty());
+            }
+        }
+        assert!(wakeups <= 8, "低频零窗唤醒次数应保持极低，实际 {wakeups}");
+    }
+
+    /// 验证 `rcv_buf` 双切片二分定位插入在乱序、重复、环形折返与跨 `u32::MAX` 回绕下的精确性。
+    #[test]
+    fn test_rcv_buf_binary_insert_out_of_order_and_wraparound() {
+        let mut kcp = Kcp::new(1, KcpConfig::fast_mode_with_wnd(128, 128)).unwrap();
+        // 先制造 VecDeque 内部环形折返，使 as_slices() 两侧均非空。
+        let start = u32::MAX.wrapping_sub(15);
+        kcp.rcv_nxt = start;
+        for offset in [2u32, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24] {
+            let sn = start.wrapping_add(offset);
+            let h = KcpPacketHeader::new(1, KcpCmd::Push, 0, 128, 0, sn, 0, 4);
+            let pkt =
+                KcpPacket::from_header_and_data(h, &sn.to_le_bytes()).unwrap().to_bytes().unwrap();
+            kcp.input(&pkt).unwrap();
+        }
+        // 交付前几个连续段制造头部弹出，再追加尾部促成环形折返。
+        for offset in [0u32, 1, 3, 5] {
+            let sn = start.wrapping_add(offset);
+            let h = KcpPacketHeader::new(1, KcpCmd::Push, 0, 128, 0, sn, 0, 4);
+            let pkt =
+                KcpPacket::from_header_and_data(h, &sn.to_le_bytes()).unwrap().to_bytes().unwrap();
+            kcp.input(&pkt).unwrap();
+        }
+        for _ in 0..7 {
+            let _ = kcp.recv().unwrap();
+        }
+        // 逆序 + 重复注入跨越 u32::MAX -> 0 的全部缺失序号。
+        for offset in (7u32..=25).rev().chain([15u32, 16, 17, 18]) {
+            let sn = start.wrapping_add(offset);
+            let h = KcpPacketHeader::new(1, KcpCmd::Push, 0, 128, 0, sn, 0, 4);
+            let pkt =
+                KcpPacket::from_header_and_data(h, &sn.to_le_bytes()).unwrap().to_bytes().unwrap();
+            kcp.input(&pkt).unwrap();
+        }
+        assert_eq!(kcp.nrcv_buf, 0);
+        for offset in 7u32..=25 {
+            let expected = start.wrapping_add(offset).to_le_bytes();
+            assert_eq!(kcp.recv().unwrap(), expected);
+        }
+        assert_eq!(kcp.rcv_nxt, start.wrapping_add(26));
     }
 }
