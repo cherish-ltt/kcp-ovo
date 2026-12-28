@@ -94,3 +94,28 @@ fn core_transfers_owned_vectors_without_a_runtime() {
         assert_eq!(receiver.recv().unwrap_err(), KcpError::QueueEmpty);
     }
 }
+
+#[test]
+fn root_reexport_builder_send_owned_and_error_helpers_work_without_stream_feature() {
+    let config = kcp_ovo::KcpConfig::fast_mode()
+        .with_mtu(1200)
+        .with_interval(15)
+        .with_nodelay(true)
+        .with_fastresend(2)
+        .with_nocwnd(true)
+        .with_wnd(64, 128)
+        .with_stream_mode(false);
+    let max_msg = config.max_message_size().unwrap();
+    assert_eq!(max_msg, (1200 - 24) * 255);
+
+    let mut kcp = kcp_ovo::Kcp::new(9, config).unwrap();
+    let owned = vec![0x5Au8; 512];
+    let ptr = owned.as_ptr();
+    assert_eq!(kcp.send_owned(owned).unwrap(), 512);
+    assert_eq!(kcp.snd_queue.front().unwrap().kcp_packet.data.as_ptr(), ptr);
+
+    let err = kcp.send_owned(vec![0u8; max_msg + 1]).unwrap_err();
+    assert!(err.is_invalid_config());
+    assert!(KcpError::QueueEmpty.is_retryable());
+    assert!(KcpError::TimedOut.is_timeout());
+}
