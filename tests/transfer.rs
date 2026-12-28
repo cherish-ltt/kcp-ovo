@@ -289,7 +289,7 @@ async fn small_messages_coalesce_within_mtu_and_deliver_exact() {
         let mut receiver = Sink::new(cfg.clone());
         sender.kcp.borrow_mut().input(&control_packet(1, KcpCmd::Wins, 128)).unwrap();
 
-        let messages: Vec<Vec<u8>> = (0..12u8).map(|i| vec![i; 10]).collect();
+        let messages: Vec<Vec<u8>> = (0..18u8).map(|i| vec![i; 10]).collect();
         for msg in &messages {
             sender.kcp.borrow_mut().send(msg).unwrap();
         }
@@ -298,7 +298,7 @@ async fn small_messages_coalesce_within_mtu_and_deliver_exact() {
         let datagrams = sender.emitted();
         assert!(
             datagrams.len() < messages.len(),
-            "12 条小消息在 mtu=160 下应自动合包，实际发出了 {} 个数据报",
+            "18 条小消息在 mtu=160 下应自动合包，实际发出了 {} 个数据报",
             datagrams.len()
         );
         assert!(datagrams.len() >= 2, "总长度超出 mtu=160 时应拆分为多个数据报");
@@ -325,4 +325,59 @@ async fn small_messages_coalesce_within_mtu_and_deliver_exact() {
             }
         }
     }
+}
+
+/// 流模式下高频小块写入应优先填满队尾未满 MSS 的段，降低段数与包头开销且字节精确
+#[tokio::test]
+async fn stream_mode_coalesces_small_sends_into_full_mss_segments() {
+    let cfg = KcpConfig { stream_mode: true, ..KcpConfig::fast_mode_with_wnd(256, 256) };
+    let mut sim = Sim::new(cfg, Net::loss(0.05).with_delay(5), 0x57ea_0001);
+    let mss = sim.a.borrow().mss as usize;
+    assert_eq!(mss, 1376);
+
+    let total_chunks = 4096usize;
+    let chunk_size = 32usize;
+    let expected = Rng::new(0x57ea_0002).bytes(total_chunks * chunk_size);
+    for chunk in expected.chunks(chunk_size) {
+        assert_eq!(sim.a.borrow_mut().send(chunk).unwrap(), chunk.len());
+    }
+
+    let expected_segs = expected.len().div_ceil(mss);
+    assert_eq!(expected_segs, 96);
+    {
+        let sender = sim.a.borrow();
+        assert_eq!(sender.nsnd_que, expected_segs, "小块写入应合并至满 MSS 段");
+        assert_eq!(sender.waitsnd(), expected_segs);
+        for (i, seg) in sender.snd_queue.iter().enumerate() {
+            let expected_len = if i + 1 < expected_segs {
+                mss
+            } else {
+                expected.len() - (expected_segs - 1) * mss
+            };
+            assert_eq!(seg.kcp_packet.data.len(), expected_len);
+            assert_eq!(seg.kcp_packet.header.len as usize, expected_len);
+            assert_eq!(seg.kcp_packet.header.frg, 0);
+            assert_eq!(seg.kcp_packet.header.sn, i as u32);
+        }
+    }
+
+    let got = sim.drain_a_to_b(15_000).await.unwrap();
+    assert_same(&got, &expected);
+    assert_eq!(sim.a.borrow().waitsnd(), 0);
+
+    // 跨队尾剩余空间的大块写入：先补满队尾段，剩余部分再按 MSS 切分新段
+    let first = Rng::new(0x57ea_0003).bytes(10);
+    let second = Rng::new(0x57ea_0004).bytes(mss * 2);
+    sim.a.borrow_mut().send(&first).unwrap();
+    sim.a.borrow_mut().send(&second).unwrap();
+    {
+        let sender = sim.a.borrow();
+        assert_eq!(sender.nsnd_que, 3);
+        let lens: Vec<usize> = sender.snd_queue.iter().map(|s| s.kcp_packet.data.len()).collect();
+        assert_eq!(lens, vec![mss, mss, 10]);
+    }
+    let mut expected_second = first;
+    expected_second.extend_from_slice(&second);
+    let got_second = sim.drain_a_to_b(10_000).await.unwrap();
+    assert_same(&got_second, &expected_second);
 }

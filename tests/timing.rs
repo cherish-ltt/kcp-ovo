@@ -849,3 +849,224 @@ async fn ack_without_una_does_not_shrink_queue() {
     assert_eq!(sink.kcp.borrow().snd_buf.len(), 4, "una 未推进时，未确认段不得被逐一删除");
     assert_eq!(sink.kcp.borrow().nsnd_buf, 4);
 }
+
+/// 解析数据报内的所有段头
+fn decode_headers(datagrams: &[Vec<u8>]) -> Vec<kcp_ovo::helper::KcpPacketHeader> {
+    let mut headers = Vec::new();
+    for dgram in datagrams {
+        let mut slice = dgram.as_slice();
+        while !slice.is_empty() {
+            let (header, rest) = kcp_ovo::helper::KcpPacketHeader::from_bytes(&mut slice).unwrap();
+            let len = header.len as usize;
+            headers.push(header);
+            slice = &rest[len..];
+        }
+    }
+    headers
+}
+
+/// 跨 ±60,000 ms 时钟偏移时，ACK 必须原样回显对端 Push.ts，Wask/Wins 保持本地时钟
+#[tokio::test]
+async fn ack_echoes_peer_push_timestamp_across_clock_skew() {
+    let rtt_ms = 40u32;
+    for (sender_clock, receiver_clock) in [(100_000u64, 40_000u64), (1_000u64, 61_000u64)] {
+        let mut receiver = Sink::new(KcpConfig::fast_mode());
+
+        // 发送方在三个不同时刻发出的乱序与重复 Push 段
+        let pushes = [
+            (0u32, sender_clock as u32),
+            (2u32, (sender_clock + 15) as u32),
+            (0u32, (sender_clock + 25) as u32),
+        ];
+        for &(sn, ts) in &pushes {
+            let pkt = common::stress::raw_packet(
+                RawHeader {
+                    conv: 1,
+                    cmd: KcpCmd::Push as u8,
+                    wnd: 128,
+                    ts,
+                    sn,
+                    una: 0,
+                    ..RawHeader::default()
+                },
+                b"ping",
+            );
+            receiver.kcp.borrow_mut().input(&pkt).unwrap();
+        }
+        // 同时触发一次 Wask 与 Wins 控制段，确认非 ACK 控制段仍使用接收端本地时钟
+        let wask_req = common::stress::raw_packet(
+            RawHeader {
+                conv: 1,
+                cmd: KcpCmd::Wask as u8,
+                wnd: 0,
+                ts: sender_clock as u32,
+                ..RawHeader::default()
+            },
+            &[],
+        );
+        receiver.kcp.borrow_mut().input(&wask_req).unwrap();
+        receiver.update(receiver_clock).await.unwrap();
+
+        let headers = decode_headers(&receiver.emitted());
+        let acks: Vec<(u32, u32)> =
+            headers.iter().filter(|h| h.cmd == KcpCmd::Ack).map(|h| (h.sn, h.ts)).collect();
+        assert_eq!(acks, pushes, "每条 ACK 必须按顺序原样回显对应 Push 的时间戳");
+
+        // 模拟对端收到 ACK 后用自身时钟计算 RTT，结果应与链路 RTT 一致
+        let sender_arrive = (sender_clock as u32).wrapping_add(rtt_ms);
+        let measured_rtt = sender_arrive.wrapping_sub(acks[0].1) as i32;
+        assert_eq!(measured_rtt, rtt_ms as i32);
+
+        let non_ack_ctrl: Vec<_> =
+            headers.iter().filter(|h| matches!(h.cmd, KcpCmd::Wask | KcpCmd::Wins)).collect();
+        assert!(!non_ack_ctrl.is_empty(), "应发出 Wask/Wins 控制段");
+        for h in non_ack_ctrl {
+            assert_eq!(h.ts, receiver_clock as u32, "Wask/Wins 应使用本地时钟");
+        }
+    }
+}
+
+/// 队头丢包且后续段已单包确认时，跳过已确认段的 RTO 重传与死链累计且不收缩 snd_buf
+#[tokio::test]
+async fn acknowledged_segments_skip_rto_retransmit_and_dead_link_on_head_loss() {
+    let cfg = KcpConfig { fastresend: 0, nocwnd: false, ..KcpConfig::fast_mode_with_wnd(32, 32) };
+    let mut sender = Sink::new(cfg.clone());
+    let mut receiver = Sink::new(cfg);
+
+    // 预热 cwnd 与 rmt_wnd，使 8 段能一次发出
+    sender.kcp.borrow_mut().cwnd = 16;
+    sender.kcp.borrow_mut().input(&common::stress::control_packet(1, KcpCmd::Wins, 32)).unwrap();
+
+    let mss = sender.kcp.borrow().mss as usize;
+    let payloads: Vec<Vec<u8>> = (0..8u8).map(|i| vec![0xA0 + i; mss]).collect();
+    for p in &payloads {
+        sender.kcp.borrow_mut().send(p).unwrap();
+    }
+    sender.update(0).await.unwrap();
+    let initial = sender.emitted();
+    assert_eq!(initial.len(), 8);
+    assert_eq!(sender.kcp.borrow().snd_buf.len(), 8);
+
+    // 丢弃队头 sn=0，仅将 sn=1..8 送达接收端
+    for pkt in &initial[1..] {
+        receiver.kcp.borrow_mut().input(pkt).unwrap();
+    }
+    receiver.update(20).await.unwrap();
+    let acks = receiver.emitted();
+    assert!(!acks.is_empty());
+    for ack in &acks {
+        sender.kcp.borrow_mut().input(ack).unwrap();
+    }
+
+    // snd_buf 保持 8 段不收缩，sn=0 尚未确认
+    assert_eq!(sender.kcp.borrow().snd_una, 0);
+    assert_eq!(sender.kcp.borrow().snd_buf.len(), 8);
+    assert_eq!(sender.kcp.borrow().nsnd_buf, 8);
+
+    // 推进时钟越过整窗 RTO：只有队头 sn=0 应超时重传，已确认的 sn=1..8 不得重传
+    let rto_deadline = sender.kcp.borrow().snd_buf.front().unwrap().resendts;
+    sender.update(rto_deadline + 10).await.unwrap();
+    let retrans = sender.emitted()[initial.len()..].to_vec();
+    let retrans_sns: Vec<u32> = decode_headers(&retrans)
+        .into_iter()
+        .filter(|h| h.cmd == KcpCmd::Push)
+        .map(|h| h.sn)
+        .collect();
+    assert_eq!(retrans_sns, vec![0], "仅队头未确认段 sn=0 应触发 RTO 重传");
+    for seg in sender.kcp.borrow().snd_buf.iter().skip(1) {
+        assert_eq!(seg.xmit, 1, "已单包确认段 sn={} 不应累加 xmit", seg.kcp_packet.header.sn);
+    }
+
+    // 若将已确认段的 xmit 人为置为达到 dead_link 且 resendts 过期，也不得触发死链或让 check() 空转
+    let now = rto_deadline + 20;
+    let dead_link = sender.kcp.borrow().dead_link;
+    {
+        let mut kcp = sender.kcp.borrow_mut();
+        for seg in kcp.snd_buf.iter_mut().skip(1) {
+            seg.xmit = dead_link;
+            seg.resendts = 1;
+        }
+    }
+    let next_check = sender.kcp.borrow().check(now);
+    assert!(next_check > now, "已确认段的过期 resendts 不应导致 check() 返回 current 空转");
+    sender.update(now).await.expect("已确认段不应触发死链判定");
+
+    // 投递重传的 sn=0 到接收端，累计 una=8 回传后整窗干净收尾且字节精确
+    for pkt in &retrans {
+        receiver.kcp.borrow_mut().input(pkt).unwrap();
+    }
+    receiver.update(now + 20).await.unwrap();
+    for ack in &receiver.emitted()[acks.len()..] {
+        sender.kcp.borrow_mut().input(ack).unwrap();
+    }
+    assert_eq!(sender.kcp.borrow().snd_una, 8);
+    assert_eq!(sender.kcp.borrow().waitsnd(), 0);
+    for expected in &payloads {
+        assert_eq!(&receiver.kcp.borrow_mut().recv().unwrap(), expected);
+    }
+}
+
+/// 队头段收到未推进 una 的单包 ACK 时仍须保留 RTO 重传兜底，避免后续 Wins 丢失造成永久卡死
+#[tokio::test]
+async fn head_segment_retains_rto_retransmit_when_una_does_not_advance() {
+    let cfg = KcpConfig { fastresend: 0, nocwnd: true, ..KcpConfig::fast_mode_with_wnd(32, 32) };
+    let mut sender = Sink::new(cfg);
+    sender.kcp.borrow_mut().input(&common::stress::control_packet(1, KcpCmd::Wins, 32)).unwrap();
+
+    let mss = sender.kcp.borrow().mss as usize;
+    sender.kcp.borrow_mut().send(&vec![0x5Au8; mss * 2]).unwrap();
+    sender.update(0).await.unwrap();
+    let initial = sender.emitted();
+    assert_eq!(initial.len(), 2);
+
+    // 模拟对端因接收背压返回 ACK(sn=0, una=0) 与 ACK(sn=1, una=0)，una 尚未推进
+    for sn in [0u32, 1u32] {
+        let ack = common::stress::raw_packet(
+            RawHeader {
+                conv: 1,
+                cmd: KcpCmd::Ack as u8,
+                wnd: 32,
+                sn,
+                una: 0,
+                ..RawHeader::default()
+            },
+            &[],
+        );
+        sender.kcp.borrow_mut().input(&ack).unwrap();
+    }
+
+    let rto_deadline = sender.kcp.borrow().snd_buf.front().unwrap().resendts;
+    sender.update(rto_deadline + 10).await.unwrap();
+    let retrans = sender.emitted()[initial.len()..].to_vec();
+    let retrans_sns: Vec<u32> = decode_headers(&retrans)
+        .into_iter()
+        .filter(|h| h.cmd == KcpCmd::Push)
+        .map(|h| h.sn)
+        .collect();
+    assert_eq!(retrans_sns, vec![0], "队头 sn=0 必须保留 RTO 重传，非队头 sn=1 跳过重传");
+
+    // 推进 una=1 后，原非队头 sn=1 成为新队头，也必须恢复 RTO 重传调度
+    let ack_una1 = common::stress::raw_packet(
+        RawHeader {
+            conv: 1,
+            cmd: KcpCmd::Ack as u8,
+            wnd: 32,
+            sn: 0,
+            una: 1,
+            ..RawHeader::default()
+        },
+        &[],
+    );
+    sender.kcp.borrow_mut().input(&ack_una1).unwrap();
+    assert_eq!(sender.kcp.borrow().snd_una, 1);
+
+    let before_head1 = sender.emitted().len();
+    let head1_deadline = sender.kcp.borrow().snd_buf.front().unwrap().resendts;
+    sender.update(head1_deadline.max(rto_deadline + 20) + 10).await.unwrap();
+    let retrans_head1: Vec<u32> = decode_headers(&sender.emitted()[before_head1..])
+        .into_iter()
+        .filter(|h| h.cmd == KcpCmd::Push)
+        .map(|h| h.sn)
+        .collect();
+    assert_eq!(retrans_head1, vec![1], "新队头 sn=1 在 una 未覆盖前必须恢复 RTO 重传");
+}
