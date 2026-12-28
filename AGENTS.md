@@ -406,6 +406,7 @@ cargo llvm-cov --workspace --all-features --summary-only   # 覆盖率需 >= 80%
 | BUG-45 | 库无条件声明全局 mimalloc | 库集成 | 下游自选全局分配器时编译失败，关闭默认 feature 也无法避开 | `src/lib.rs`、`Cargo.toml` 移除分配器声明和依赖 |
 | BUG-46 | normal/fast 超时退避语义反转，期限使用旧 RTO | 重传时序 | 普通模式不累加、快速模式翻倍，连续丢包恢复不符合配置契约 | `kcp.rs::flush`：普通模式加 `max(rto, rx_rto)`，快速模式加 `rto/2`，饱和累加并限幅后安排下一期限 |
 | BUG-47 | 客户端 output 忽略 UDP send 的内层错误 | 高层输出 | 系统拒绝的 UDP 输出被报成成功，协议状态和等待结果失真 | `stream.rs::send_udp` 保留 socket 错误，后台输出失败退出并唤醒等待者 |
+| BUG-48 | `ACK` 报文填充本地时钟而非回显对端 `Push.ts` | 协议互通 | 与依赖 `ACK.ts` 计算 RTT 的上游 `c-kcp` 跨时钟偏移互通时，对端 RTT/RTO 锁死或永不更新 | `kcp.rs`：`acklist` 成对保存 `(sn, ts)`，`KcpCmd::Ack` 原样回显对端 `ts` |
 
 其中 BUG-9、BUG-10、BUG-18、BUG-19、BUG-24、BUG-25、BUG-27 属于「线上会永久卡死、
 panic 或静默丢数据」的严重级缺陷，BUG-13、BUG-14、BUG-17、BUG-26 属于「不丢数据但
@@ -514,6 +515,7 @@ panic 或静默丢数据」的严重级缺陷，BUG-13、BUG-14、BUG-17、BUG-2
 | BUG-45 | 集成测试 crate 显式声明 System 全局分配器，默认与无默认 feature 均须编译通过 | `tests/api_contract.rs`、Rust CI 与 Release 工作流 |
 | BUG-46 | `normal_timeout_backoff_uses_new_deadline`、`fast_timeout_backoff_uses_new_deadline`、`timeout_backoff_is_bounded_and_obeys_dead_link`、`timeout_and_fastack_are_exclusive_and_ack_recovery_preserves_rtt`、`backoff_modes_deliver_on_clean_burst_and_blackout_links` | `tests/retransmit.rs` |
 | BUG-47 | `udp_output_preserves_socket_error`（65508 字节 UDP 确定报错）、`stopped_stream_worker_wakes_confirmation_waiter` | `src/stream.rs` |
+| BUG-48 | `ack_echoes_peer_push_timestamp_across_clock_skew` | `tests/timing.rs` |
 
 #### 三、维护规则
 
