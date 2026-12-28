@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::stress::{Sink, control_packet, transfer_a_to_b};
+use common::stress::{RawHeader, Sink, control_packet, raw_packet, transfer_a_to_b};
 use common::{Net, Rng, Sim, Solo, assert_same};
 use kcp_ovo::KcpConfig;
 use kcp_ovo::core::kcp::Kcp;
@@ -274,4 +274,125 @@ fn default_dead_link_matches_ikcp() {
     let kcp = Kcp::new(1, KcpConfig::default()).unwrap();
     assert_eq!(kcp.dead_link, kcp_ovo::helper::IKCP_DEADLINK);
     assert_eq!(kcp.dead_link, 20);
+}
+
+/// 快速重传必须受 fastlimit 约束；fastlimit <= 0 表示不设上限
+#[tokio::test]
+async fn fastlimit_caps_fast_retransmits_and_non_positive_disables_cap() {
+    for (fastlimit, expect_retransmits) in [(2i32, 2usize), (0i32, 4usize), (-1i32, 4usize)] {
+        let cfg = KcpConfig { fastresend: 2, interval: 1, ..KcpConfig::fast_mode() };
+        let mut sink = Sink::new(cfg);
+        sink.kcp.borrow_mut().fastlimit = fastlimit;
+        sink.kcp.borrow_mut().input(&control_packet(1, KcpCmd::Wins, 128)).unwrap();
+        sink.kcp.borrow_mut().send(b"fast-limited").unwrap();
+        sink.update(0).await.unwrap();
+        assert_eq!(sink.count_cmd(KcpCmd::Push), 1);
+
+        let mut fast_retrans = 0usize;
+        for round in 1..=4u64 {
+            sink.clear();
+            {
+                let mut kcp = sink.kcp.borrow_mut();
+                let seg = kcp.snd_buf.front_mut().unwrap();
+                seg.fastack = 2;
+                seg.resendts = 10_000;
+            }
+            sink.update(round * 10).await.unwrap();
+            fast_retrans += sink.count_cmd(KcpCmd::Push);
+        }
+        assert_eq!(
+            fast_retrans, expect_retransmits,
+            "fastlimit={fastlimit} 时快速重传次数不符合预期"
+        );
+    }
+}
+
+/// 达到 fastlimit 后即使 fastack 再次满足阈值也不得提前触发死链，仅在 RTO 到期后才触发
+#[tokio::test]
+async fn fastlimit_blocks_early_dead_link_until_rto() {
+    let cfg = KcpConfig { fastresend: 2, interval: 10, ..KcpConfig::fast_mode() };
+    let mut sink = Sink::new(cfg);
+    {
+        let mut kcp = sink.kcp.borrow_mut();
+        kcp.fastlimit = 1;
+        kcp.dead_link = 2;
+        kcp.input(&control_packet(1, KcpCmd::Wins, 128)).unwrap();
+        for _ in 0..5 {
+            kcp.send(b"seg").unwrap();
+        }
+    }
+    sink.update(100).await.unwrap();
+    let rto_deadline = sink.kcp.borrow().snd_buf.front().unwrap().resendts;
+
+    // 第一轮真实乱序 ACK（sn=1, 2）触发 sn=0 快速重传（xmit: 1 -> 2，已达 fastlimit=1 上限）
+    for sn in [1u32, 2] {
+        let ack = raw_packet(
+            RawHeader { conv: 1, cmd: KcpCmd::Ack as u8, wnd: 128, ts: 100, sn, una: 0, frg: 0 },
+            &[],
+        );
+        sink.kcp.borrow_mut().input(&ack).unwrap();
+    }
+    sink.clear();
+    sink.update(120).await.unwrap();
+    assert_eq!(sink.count_cmd(KcpCmd::Push), 1);
+    let second_deadline = sink.kcp.borrow().snd_buf.front().unwrap().resendts;
+    assert!(second_deadline >= rto_deadline);
+
+    // 第二轮真实乱序 ACK（sn=3, 4）令 sn=0 的 fastack=2，但 xmit=2 > fastlimit=1，不得提前死链
+    for sn in [3u32, 4] {
+        let ack = raw_packet(
+            RawHeader { conv: 1, cmd: KcpCmd::Ack as u8, wnd: 128, ts: 100, sn, una: 0, frg: 0 },
+            &[],
+        );
+        sink.kcp.borrow_mut().input(&ack).unwrap();
+    }
+    sink.clear();
+    sink.update(140).await.unwrap();
+    assert_eq!(sink.count_cmd(KcpCmd::Push), 0, "超 fastlimit 后不应继续快速重传");
+
+    // 直到 RTO 到期时才允许触发超时重传并判定死链
+    let err = sink.update(second_deadline).await.unwrap_err();
+    assert!(err.to_string().contains("Connection lost"), "RTO 到期后应正常报死链: {err}");
+}
+
+/// 输出失败后补发成功时，仅在成功提交后回写 ts，避免首传失败拉高 RTT 采样
+#[tokio::test]
+async fn failed_output_does_not_inflate_srtt_on_later_success() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let fail_next = Arc::new(AtomicBool::new(true));
+    let mut kcp = Kcp::new(1, KcpConfig::fast_mode()).unwrap();
+    let flag = fail_next.clone();
+    kcp.set_output(move |data| {
+        let flag = flag.clone();
+        async move {
+            if flag.swap(false, Ordering::SeqCst) {
+                Err(kcp_ovo::KcpError::IoError("transient send error".to_string()))
+            } else {
+                Ok(data.len())
+            }
+        }
+    });
+    kcp.input(&control_packet(1, KcpCmd::Wins, 128)).unwrap();
+    kcp.send(b"rtt-probe").unwrap();
+
+    // 100ms 首次输出失败：段留在 snd_buf 且 xmit 仍为 0
+    assert!(kcp.update(100).await.is_err());
+    assert_eq!(kcp.snd_buf.front().unwrap().xmit, 0);
+
+    // 140ms 补发成功：ts 应被回写为 140
+    kcp.update(140).await.unwrap();
+    let seg = kcp.snd_buf.front().unwrap();
+    assert_eq!(seg.xmit, 1);
+    assert_eq!(seg.kcp_packet.header.ts, 140);
+
+    // 160ms 收到 ACK：有效 RTT 应为 20ms，而非 60ms
+    kcp.current = 160;
+    let ack = raw_packet(
+        RawHeader { conv: 1, cmd: KcpCmd::Ack as u8, wnd: 128, ts: 140, sn: 0, una: 1, frg: 0 },
+        &[],
+    );
+    kcp.input(&ack).unwrap();
+    assert_eq!(kcp.rx_srtt, 20, "首传失败后补发成功的 RTT 采样应为 20ms");
 }
