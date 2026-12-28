@@ -2,10 +2,50 @@
 
 mod common;
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::task::Poll;
 use std::time::Duration;
+
+thread_local! {
+    static TRACK_LARGE_ALLOCS: Cell<bool> = const { Cell::new(false) };
+    static LARGE_ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+struct TrackingAlloc;
+
+unsafe impl GlobalAlloc for TrackingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if layout.size() >= 1024 {
+            let _ = TRACK_LARGE_ALLOCS.try_with(|flag| {
+                if flag.get() {
+                    let _ = LARGE_ALLOC_COUNT.try_with(|cnt| cnt.set(cnt.get() + 1));
+                }
+            });
+        }
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if new_size >= 1024 {
+            let _ = TRACK_LARGE_ALLOCS.try_with(|flag| {
+                if flag.get() {
+                    let _ = LARGE_ALLOC_COUNT.try_with(|cnt| cnt.set(cnt.get() + 1));
+                }
+            });
+        }
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOC: TrackingAlloc = TrackingAlloc;
 
 use kcp_ovo::helper::{IKCP_OVERHEAD, KcpPacketHeader};
 use kcp_ovo::stream::{CHANNEL_SIZE, KcpListener, KcpStream, StreamConfig};
@@ -397,4 +437,34 @@ async fn old_listener_operations_cannot_migrate_to_recreated_address() {
     })
     .await
     .unwrap();
+}
+
+/// 验证发送通道满时 `try_send` 先预留槽位再拒绝，不发生载荷堆分配。
+#[tokio::test]
+async fn try_send_full_queue_avoids_payload_allocation() {
+    let listener = KcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut stream = KcpStream::connect(listener.local_addr()).await.unwrap();
+    let sender = stream.sender();
+    let payload = vec![0x42u8; 4096];
+
+    for _ in 0..(CHANNEL_SIZE * 4) {
+        if sender.try_send(&payload).is_err() {
+            break;
+        }
+    }
+
+    LARGE_ALLOC_COUNT.with(|c| c.set(0));
+    TRACK_LARGE_ALLOCS.with(|f| f.set(true));
+    let mut rejected = 0usize;
+    for _ in 0..64 {
+        if sender.try_send(&payload).is_err() {
+            rejected += 1;
+        }
+    }
+    TRACK_LARGE_ALLOCS.with(|f| f.set(false));
+    let large_allocs = LARGE_ALLOC_COUNT.with(Cell::get);
+
+    assert_eq!(rejected, 64, "通道满时连续 64 次 try_send 应全部被拒绝");
+    assert_eq!(large_allocs, 0, "满通道拒绝 try_send 不应产生任何载荷堆分配");
+    stream.close().unwrap();
 }
