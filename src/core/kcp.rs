@@ -7,9 +7,9 @@ use crate::KcpCmd;
 use crate::config::KcpConfig;
 use crate::error::{IncompleteDataType, KcpError, KcpResult};
 use crate::helper::{
-    IKCP_ASK_SEND, IKCP_ASK_TELL, IKCP_DEADLINK, IKCP_FASTACK_LIMIT, IKCP_OVERHEAD,
-    IKCP_PROBE_INIT, IKCP_PROBE_LIMIT, IKCP_RTO_DEF, IKCP_RTO_MAX, IKCP_RTO_MIN, IKCP_RTO_NDL,
-    IKCP_THRESH_INIT, IKCP_THRESH_INIT_WND, IKCP_THRESH_MIN, KcpPacket, KcpPacketHeader,
+    IKCP_ASK_SEND, IKCP_ASK_TELL, IKCP_DEADLINK, IKCP_OVERHEAD, IKCP_PROBE_INIT, IKCP_PROBE_LIMIT,
+    IKCP_RTO_DEF, IKCP_RTO_MAX, IKCP_RTO_MIN, IKCP_RTO_NDL, IKCP_THRESH_INIT, IKCP_THRESH_INIT_WND,
+    IKCP_THRESH_MIN, KcpPacket, KcpPacketHeader,
 };
 use crate::queue::{KcpDeque, Segment};
 
@@ -436,6 +436,7 @@ pub struct Kcp {
     max_fastack: u32,
     idle_ticks: u8,
     pub fastresend: i32,
+    /// 单段最大快速重传次数上限：`<= 0`（默认 `0`）表示不限制，正数仅限制快速重传且不限制超时 RTO。
     pub fastlimit: i32,
     pub nocwnd: bool,
     pub logmask: u32,
@@ -512,7 +513,7 @@ impl Kcp {
             max_fastack: 0,
             idle_ticks: 0,
             fastresend: config.fastresend,
-            fastlimit: IKCP_FASTACK_LIMIT,
+            fastlimit: 0,
             nocwnd: config.nocwnd,
             logmask: 0,
             output: None,
@@ -1371,17 +1372,7 @@ impl Kcp {
                             && timediff_u64(current, s.resendts) >= 0)
                 })
             };
-        let fast_due = self.fastresend > 0
-            && if !self.snd_buf.dirty {
-                self.max_fastack >= self.fastresend as u32
-            } else {
-                self.snd_buf.iter().any(|s| {
-                    !self.is_non_head_acked(s.kcp_packet.header.sn)
-                        && s.xmit > 0
-                        && self.can_fast_retransmit(s)
-                })
-            };
-        if !flush_due && !probe_due && !buf_due && !fast_due {
+        if !flush_due && !probe_due && !buf_due {
             return false;
         }
         if flush_due {
@@ -1391,6 +1382,7 @@ impl Kcp {
             } else {
                 self.probe_wait == 0 && self.ts_probe == 0
             };
+            let fast_due = self.fastresend > 0 && self.max_fastack >= self.fastresend as u32;
             if !probe_due
                 && !buf_due
                 && !fast_due
@@ -1450,19 +1442,6 @@ impl Kcp {
             }
         }
         if (self.probe & IKCP_ASK_SEND) != 0 {
-            return current;
-        }
-        let fast_due = self.fastresend > 0
-            && if !self.snd_buf.dirty {
-                self.max_fastack >= self.fastresend as u32
-            } else {
-                self.snd_buf.iter().any(|seg| {
-                    !self.is_non_head_acked(seg.kcp_packet.header.sn)
-                        && seg.xmit > 0
-                        && self.can_fast_retransmit(seg)
-                })
-            };
-        if fast_due {
             return current;
         }
         if self.rmt_wnd == 0
