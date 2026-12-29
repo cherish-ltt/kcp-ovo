@@ -717,38 +717,39 @@ impl Kcp {
         sn != self.snd_una && self.acknowledged.contains(sn)
     }
 
+    /// 检查是否存在处于提前快速重传窗口（`xmit <= 2`）且已达 `fastresend` 阈值的段。
     #[inline]
-    fn has_fast_retransmit_due(&self) -> bool {
+    fn has_early_fast_retransmit_pending(&self) -> bool {
         if self.fastresend <= 0 || self.snd_buf.is_empty() {
             return false;
         }
-        if !self.snd_buf.dirty {
-            self.max_fastack >= self.fastresend as u32
-        } else {
-            self.snd_buf.iter().any(|s| {
-                s.xmit > 0
-                    && !self.is_non_head_acked(s.kcp_packet.header.sn)
-                    && self.can_fast_retransmit(s)
-            })
+        if !self.snd_buf.dirty && self.max_fastack < self.fastresend as u32 {
+            return false;
         }
+        self.snd_buf.iter().any(|s| {
+            s.xmit > 0
+                && s.xmit <= 2
+                && !self.is_non_head_acked(s.kcp_packet.header.sn)
+                && self.can_fast_retransmit(s)
+        })
     }
 
-    /// 检查 `current` 时刻是否存在需要立即触发（且受同毫秒节流保护）的快速重传段。
+    /// 检查 `current` 时刻是否存在需要提前打破 `ts_flush` 立即触发快速重传的段。
     ///
-    /// 同一段若已在当前毫秒 `current` 刚刚发出/重传过（`seg.kcp_packet.header.ts == current as u32`），
-    /// 则等待下一毫秒再评估快速重传，避免单毫秒内多批在途乱序 ACK 在一次 RTT 尚未返回前把同一段
-    /// 连续重传至 `dead_link` 造成误判断链。
+    /// - 第 1 次快速重传（`xmit == 1`）：立即触发；
+    /// - 第 2 次快速重传（`xmit == 2`）：至少跨越 1ms（`seg.ts != current as u32`）后触发，
+    ///   避免同毫秒连续乱序 ACK 烧掉两次 `xmit`；
+    /// - 第 3 次及以后（`xmit >= 3`）：回归常规 `ts_flush` 周期，避免单轮突发 ACK 误判死链。
     #[inline]
     fn has_fast_retransmit_due_at(&self, current: u64) -> bool {
-        if !self.has_fast_retransmit_due() {
+        if !self.has_early_fast_retransmit_pending() {
             return false;
         }
         let now32 = current as u32;
         self.snd_buf.iter().any(|s| {
-            s.xmit > 0
-                && !self.is_non_head_acked(s.kcp_packet.header.sn)
+            !self.is_non_head_acked(s.kcp_packet.header.sn)
                 && self.can_fast_retransmit(s)
-                && (s.xmit <= 2 || s.kcp_packet.header.ts != now32)
+                && (s.xmit == 1 || (s.xmit == 2 && s.kcp_packet.header.ts != now32))
         })
     }
 
@@ -798,7 +799,7 @@ impl Kcp {
         {
             return Some(current);
         }
-        if self.has_fast_retransmit_due() {
+        if self.has_early_fast_retransmit_pending() {
             earliest = min_ts(earliest, current.wrapping_add(1));
         }
 
@@ -909,19 +910,27 @@ impl Kcp {
         scratch: &mut Vec<u8>,
         sender: &mut S,
     ) -> KcpResult<bool> {
-        if force {
+        let allow_regular_fast = if force {
             self.current = current;
             if !self.updated {
                 self.updated = true;
                 self.ts_flush = current.wrapping_add(self.interval);
+                true
+            } else if timediff_u64(current, self.ts_flush) >= 0 {
+                self.ts_flush = current.wrapping_add(self.interval);
+                true
+            } else {
+                false
             }
-        } else if !self.should_flush_on_update(current) {
+        } else if let Some(flush_due) = self.should_flush_on_update(current) {
+            flush_due
+        } else {
             if self.idle_stage < 2 && self.queues_all_empty() {
                 self.check_idle_shrink(current);
             }
             return Ok(false);
-        }
-        self.flush_with(sender, Some(scratch)).await?;
+        };
+        self.flush_with(sender, Some(scratch), allow_regular_fast).await?;
         Ok(true)
     }
 
@@ -1266,40 +1275,62 @@ impl Kcp {
             && timediff_u32(self.snd_nxt, header.una) >= 0;
         match header.cmd {
             KcpCmd::Ack => {
-                let mut sent = false;
-                if !self.acknowledged.contains(header.sn) {
-                    let idx = self.find_snd_buf(header.sn);
-                    sent = self.parse_ack_at(idx);
-                }
-                if una_valid {
-                    self.apply_una_and_cwnd(header.una);
-                }
-                if sent && timediff_u32(header.sn, self.snd_una) >= 0 {
-                    self.acknowledged.insert(header.sn);
-                    let idx = self.find_snd_buf(header.sn);
-                    if let Some(i) = idx
-                        && let Some(seg) = self.snd_buf.inner.get_mut(i)
-                    {
-                        seg.fastack = 0;
-                        if self.min_resendts_lb == Some(seg.resendts) {
-                            self.resend_exact = false;
-                        }
-                    }
-                    if idx.is_none_or(|i| i > 0) {
-                        if self.writelog.is_none()
-                            && let Some(batch) = fastack_batch.as_deref_mut()
-                        {
-                            batch.push(header.sn);
-                            if batch.is_full() {
-                                self.flush_fastack_batch(batch);
+                if self.writelog.is_some() {
+                    if !self.acknowledged.contains(header.sn) {
+                        let idx = self.find_snd_buf(header.sn);
+                        let sent = self.parse_ack_at(idx);
+                        if sent && timediff_u32(header.sn, self.snd_una) >= 0 {
+                            self.acknowledged.insert(header.sn);
+                            if let Some(i) = idx
+                                && let Some(seg) = self.snd_buf.inner.get_mut(i)
+                            {
+                                seg.fastack = 0;
+                                if self.min_resendts_lb == Some(seg.resendts) {
+                                    self.resend_exact = false;
+                                }
                             }
-                        } else {
-                            self.parse_fastack_until(header.sn, idx);
+                            if idx.is_none_or(|i| i > 0) {
+                                self.parse_fastack_until(header.sn, idx);
+                            }
                         }
                     }
-                }
-                if let Some(ref writelog) = self.writelog {
-                    writelog(&format!("input ack: sn={}", header.sn), self);
+                    if let Some(ref writelog) = self.writelog {
+                        writelog(&format!("input ack: sn={}", header.sn), self);
+                    }
+                    if una_valid {
+                        self.apply_una_and_cwnd(header.una);
+                    }
+                } else {
+                    let mut sent = false;
+                    if !self.acknowledged.contains(header.sn) {
+                        let idx = self.find_snd_buf(header.sn);
+                        sent = self.parse_ack_at(idx);
+                    }
+                    if una_valid {
+                        self.apply_una_and_cwnd(header.una);
+                    }
+                    if sent && timediff_u32(header.sn, self.snd_una) >= 0 {
+                        self.acknowledged.insert(header.sn);
+                        let idx = self.find_snd_buf(header.sn);
+                        if let Some(i) = idx
+                            && let Some(seg) = self.snd_buf.inner.get_mut(i)
+                        {
+                            seg.fastack = 0;
+                            if self.min_resendts_lb == Some(seg.resendts) {
+                                self.resend_exact = false;
+                            }
+                        }
+                        if idx.is_none_or(|i| i > 0) {
+                            if let Some(batch) = fastack_batch.as_deref_mut() {
+                                batch.push(header.sn);
+                                if batch.is_full() {
+                                    self.flush_fastack_batch(batch);
+                                }
+                            } else {
+                                self.parse_fastack_until(header.sn, idx);
+                            }
+                        }
+                    }
                 }
             },
             KcpCmd::Push => {
@@ -1362,15 +1393,25 @@ impl Kcp {
     #[inline]
     fn find_snd_buf(&self, sn: u32) -> Option<usize> {
         let front = self.snd_buf.front()?;
-        let idx = sn.wrapping_sub(front.kcp_packet.header.sn) as usize;
-        if self.snd_buf.inner.get(idx).is_some_and(|s| s.kcp_packet.header.sn == sn) {
-            return Some(idx);
+        let diff = timediff_u32(sn, front.kcp_packet.header.sn);
+        if diff >= 0 {
+            let idx = diff as usize;
+            if let Some(s) = self.snd_buf.inner.get(idx) {
+                if s.kcp_packet.header.sn == sn {
+                    return Some(idx);
+                }
+            } else if !self.snd_buf.dirty {
+                return None;
+            }
+        } else if !self.snd_buf.dirty {
+            return None;
         }
         self.snd_buf.iter().position(|s| s.kcp_packet.header.sn == sn)
     }
 
     fn parse_una(&mut self, una: u32) {
         let mut popped = 0usize;
+        let mut popped_max_fastack = false;
         let mss = self.mss as usize;
         while let Some(seg) = self.snd_buf.front() {
             if timediff_u32(una, seg.kcp_packet.header.sn) <= 0 {
@@ -1378,6 +1419,9 @@ impl Kcp {
             }
             let sn = seg.kcp_packet.header.sn;
             let resendts = seg.resendts;
+            if self.max_fastack > 0 && seg.fastack >= self.max_fastack {
+                popped_max_fastack = true;
+            }
             self.acknowledged.remove(sn);
             let removed = self.snd_buf.inner.pop_front().unwrap();
             self.buf_pool.recycle(removed.kcp_packet.data, mss);
@@ -1395,6 +1439,18 @@ impl Kcp {
             self.first_unsent = 0;
             self.max_xmit = 0;
             self.max_fastack = 0;
+        } else if popped_max_fastack {
+            self.max_fastack = self
+                .snd_buf
+                .iter()
+                .filter(|s| {
+                    s.xmit > 0
+                        && !self.is_non_head_acked(s.kcp_packet.header.sn)
+                        && (self.fastlimit <= 0 || s.xmit <= self.fastlimit as u32)
+                })
+                .map(|s| s.fastack)
+                .max()
+                .unwrap_or(0);
         }
         if timediff_u32(una, self.snd_una) > 0 {
             self.snd_una = una;
@@ -1623,7 +1679,7 @@ impl Kcp {
 
     #[cfg(test)]
     async fn flush(&mut self) -> KcpResult<()> {
-        self.flush_with(&mut CallbackSink, None).await
+        self.flush_with(&mut CallbackSink, None, true).await
     }
 
     #[inline(never)]
@@ -1631,6 +1687,7 @@ impl Kcp {
         &mut self,
         sink: &mut S,
         scratch: Option<&mut Vec<u8>>,
+        allow_regular_fast: bool,
     ) -> KcpResult<()> {
         let mut can_send = self.send_limit().saturating_sub(self.nsnd_buf);
         if can_send > 0 && !self.snd_queue.is_empty() && !self.has_unsent {
@@ -1673,7 +1730,7 @@ impl Kcp {
         let buf = scratch.unwrap_or(&mut local_buf);
         buf.clear();
         let mut batch = FlushBatch::new(buf, self.mtu as usize);
-        let result = self.flush_segments_batched(sink, &mut batch).await;
+        let result = self.flush_segments_batched(sink, &mut batch, allow_regular_fast).await;
         batch.buf.clear();
         result
     }
@@ -1772,6 +1829,7 @@ impl Kcp {
         &mut self,
         sink: &mut S,
         batch: &mut FlushBatch<'_>,
+        allow_regular_fast: bool,
     ) -> KcpResult<()> {
         let mut lost = false;
         let mut change = false;
@@ -1816,7 +1874,9 @@ impl Kcp {
                     && seg.xmit >= self.dead_link
                     && (timediff_u32(now32, seg.resendts as u32) >= 0
                         || (self.can_fast_retransmit(seg)
-                            && (seg.xmit <= 2 || seg.kcp_packet.header.ts != now32)))
+                            && (seg.xmit == 1
+                                || (seg.xmit == 2 && seg.kcp_packet.header.ts != now32)
+                                || allow_regular_fast)))
             })
         {
             self.emit_batch(sink, batch, &mut lost, &mut change).await?;
@@ -1869,7 +1929,9 @@ impl Kcp {
                         TransmitKind::Timeout { head_acked },
                     )
                 } else if self.can_fast_retransmit(seg)
-                    && (seg.xmit <= 2 || seg.kcp_packet.header.ts != now32)
+                    && (seg.xmit == 1
+                        || (seg.xmit == 2 && seg.kcp_packet.header.ts != now32)
+                        || allow_regular_fast)
                 {
                     (seg.xmit + 1, current.wrapping_add(seg.rto), seg.rto, TransmitKind::Fast)
                 } else {
@@ -1920,7 +1982,7 @@ impl Kcp {
     }
 
     #[inline]
-    fn should_flush_on_update(&mut self, current: u64) -> bool {
+    fn should_flush_on_update(&mut self, current: u64) -> Option<bool> {
         self.current = current;
         if !self.updated {
             self.updated = true;
@@ -1944,7 +2006,7 @@ impl Kcp {
             };
         let fast_due = self.has_fast_retransmit_due_at(current);
         if !flush_due && !probe_due && !buf_due && !fast_due {
-            return false;
+            return None;
         }
         if flush_due {
             self.ts_flush = current.wrapping_add(self.interval);
@@ -1956,6 +2018,7 @@ impl Kcp {
             if !probe_due
                 && !buf_due
                 && !fast_due
+                && !(self.fastresend > 0 && self.max_fastack >= self.fastresend as u32)
                 && !self.snd_buf.dirty
                 && self.snd_queue.is_empty()
                 && self.ack_head >= self.acklist.len()
@@ -1965,22 +2028,22 @@ impl Kcp {
                 if self.idle_stage < 2 {
                     self.check_idle_shrink(current);
                 }
-                return false;
+                return None;
             }
         }
         if (probe_due || (self.rmt_wnd == 0 && self.probe_wait == 0)) && self.idle_stage < 2 {
             self.check_idle_shrink(current);
         }
-        true
+        Some(flush_due)
     }
 
     /// 更新 KCP 状态：调整时钟并按需触发 flush
     #[inline]
     pub fn update(&mut self, current: u64) -> impl Future<Output = KcpResult<()>> + Send + '_ {
-        let needs_flush = self.should_flush_on_update(current);
+        let flush_mode = self.should_flush_on_update(current);
         async move {
-            if needs_flush {
-                self.flush_with(&mut CallbackSink, None).await?;
+            if let Some(allow_regular_fast) = flush_mode {
+                self.flush_with(&mut CallbackSink, None, allow_regular_fast).await?;
             }
             Ok(())
         }
@@ -1992,7 +2055,7 @@ impl Kcp {
             return current;
         }
         let mut ts_flush = self.ts_flush;
-        if self.has_fast_retransmit_due() {
+        if self.has_early_fast_retransmit_pending() {
             let next_ms = current.wrapping_add(1);
             if timediff_u64(next_ms, ts_flush) < 0 {
                 ts_flush = next_ms;

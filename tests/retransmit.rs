@@ -447,6 +447,53 @@ async fn coalesced_out_of_order_acks_accumulate_fastack_and_writelog() {
     assert_eq!(plain_fastacks, vec![(0, 3), (1, 0), (2, 2), (3, 0), (4, 0), (5, 0)]);
     assert!(!logs.lock().unwrap().is_empty(), "writelog 回调必须被触发");
 
+    // 验证批量 fastack 严格封顶在 255（即使 delta=3 导致 254+3=257 也必须截断为 255）
+    let mut cap_sink = Sink::new(KcpConfig::fast_mode_with_wnd(64, 64));
+    cap_sink.kcp.borrow_mut().input(&control_packet(1, KcpCmd::Wins, 64)).unwrap();
+    for i in 0..5u8 {
+        cap_sink.kcp.borrow_mut().send(&[i; 8]).unwrap();
+    }
+    cap_sink.update(100).await.unwrap();
+    cap_sink.kcp.borrow_mut().snd_buf.front_mut().unwrap().fastack = 254;
+    let mut cap_acks = Vec::new();
+    for sn in [1u32, 2, 3] {
+        cap_acks.extend_from_slice(&raw_packet(
+            RawHeader { conv: 1, cmd: KcpCmd::Ack as u8, wnd: 64, ts: 100, sn, una: 0, frg: 0 },
+            &[],
+        ));
+    }
+    cap_sink.kcp.borrow_mut().input(&cap_acks).unwrap();
+    assert_eq!(
+        cap_sink.kcp.borrow().snd_buf.front().unwrap().fastack,
+        255,
+        "批量 fastack 累加必须严格封顶在 255"
+    );
+
+    // 验证 writelog 回调在 parse_una 推进之前触发（回调内观察到的 snd_una 为推进前的值）
+    let mut order_sink = Sink::new(KcpConfig::fast_mode_with_wnd(64, 64));
+    let observed_una = Arc::new(Mutex::new(Vec::<u32>::new()));
+    let obs_ref = observed_una.clone();
+    {
+        let mut kcp = order_sink.kcp.borrow_mut();
+        kcp.logmask = !0;
+        kcp.set_log(move |_msg, k| {
+            obs_ref.lock().unwrap().push(k.snd_una);
+        });
+    }
+    order_sink.kcp.borrow_mut().input(&control_packet(1, KcpCmd::Wins, 64)).unwrap();
+    order_sink.kcp.borrow_mut().send(b"a").unwrap();
+    order_sink.update(100).await.unwrap();
+    order_sink
+        .kcp
+        .borrow_mut()
+        .input(&raw_packet(
+            RawHeader { conv: 1, cmd: KcpCmd::Ack as u8, wnd: 64, ts: 100, sn: 0, una: 1, frg: 0 },
+            &[],
+        ))
+        .unwrap();
+    assert_eq!(*observed_una.lock().unwrap(), vec![0], "writelog 必须在 parse_una 推进之前触发");
+    assert_eq!(order_sink.kcp.borrow().snd_una, 1);
+
     // 额外验证合包内递进 una 的 cwnd 逐段增长与逐包输入完全等价
     let mut batch_cwnd = Sink::new(KcpConfig::normal_mode());
     let mut step_cwnd = Sink::new(KcpConfig::normal_mode());

@@ -1199,7 +1199,7 @@ async fn fast_due_triggers_same_ms_retransmit_and_respects_throttling() {
         .collect();
     assert_eq!(retrans, vec![0], "同毫秒 update(100) 必须立即快速重传 sn=0");
 
-    // 同毫秒继续涌入多批乱序 ACK：每段在同毫秒内受节流保护（最多 2 次快速重传），不会刷爆 dead_link
+    // 同毫秒继续涌入多批同轮首发 ACK（ts=100）：受轮次时间戳门控保护，不得再次累加 fastack 或刷爆 dead_link
     for batch in [[3u32, 4], [5, 6], [6, 7], [5, 7]] {
         for sn in batch {
             let ack = common::stress::raw_packet(
@@ -1216,13 +1216,139 @@ async fn fast_due_triggers_same_ms_retransmit_and_respects_throttling() {
             );
             sink.kcp.borrow_mut().input(&ack).unwrap();
         }
-        sink.update(100).await.expect("同毫秒连续乱序 ACK 不得误触发 dead_link");
+        sink.update(100).await.expect("同轮连续乱序 ACK 不得误触发 dead_link");
     }
 
     let xmit_same_ms = sink.kcp.borrow().snd_buf.front().unwrap().xmit;
-    assert!(xmit_same_ms <= 3, "同毫秒内首传 + 最多 2 次快速重传，实际 xmit={xmit_same_ms}");
-    // 受同毫秒节流挂起时，check(100) 应收紧至 101 以便下一毫秒立刻续传
-    assert_eq!(sink.kcp.borrow().check(100), 101, "同毫秒节流挂起时应安排下一毫秒继续快速重传");
+    assert!(
+        xmit_same_ms <= 3,
+        "同轮旧 ACK 不得反复推高已快重传段的 xmit，实际 xmit={xmit_same_ms}"
+    );
+    assert!(sink.kcp.borrow().check(100) > 100, "无新轮次 ACK 证据时 check(100) 不得自旋");
+
+    // 验证 parse_una 弹出已达快重传阈值的段后，max_fastack 同步刷新，check() 不再误返 current 空刷
+    sink.kcp.borrow_mut().snd_buf.front_mut().unwrap().fastack = 2;
+    sink.kcp
+        .borrow_mut()
+        .input(&common::stress::raw_packet(
+            RawHeader {
+                conv: 1,
+                cmd: KcpCmd::Ack as u8,
+                wnd: 64,
+                ts: 101,
+                sn: 0,
+                una: 1,
+                ..RawHeader::default()
+            },
+            &[],
+        ))
+        .unwrap();
+    assert!(
+        sink.kcp.borrow().check(101) > 101,
+        "parse_una 弹出高 fastack 队头后 check(101) 不得误返 101"
+    );
+}
+
+/// 41 段突发延迟 SN0 + 20 份同轮首发双 ACK（同毫秒与跨 20ms 两种形态）：
+/// 绝不误判死链，放回 SN0 后 41 段逐字节交付。
+#[tokio::test]
+async fn burst_41_segments_delayed_sn0_does_not_false_dead_link() {
+    for spread_ms in [false, true] {
+        let cfg = KcpConfig {
+            nodelay: true,
+            interval: 10,
+            fastresend: 2,
+            nocwnd: true,
+            snd_wnd: 64,
+            rcv_wnd: 64,
+            ..KcpConfig::default()
+        };
+        let mut sender = Sink::new(cfg.clone());
+        let receiver = Sink::new(cfg);
+        sender
+            .kcp
+            .borrow_mut()
+            .input(&common::stress::control_packet(1, KcpCmd::Wins, 64))
+            .unwrap();
+
+        let payloads: Vec<Vec<u8>> = (0..41u8).map(|i| vec![i; 64]).collect();
+        for p in &payloads {
+            sender.kcp.borrow_mut().send(p).unwrap();
+        }
+        sender.update(100).await.unwrap();
+        let emitted = sender.emitted();
+
+        // 扣留 SN0，将 SN1..40 拆成 20 份双段送入 receiver，回传 20 份 ts=100 的双 ACK
+        let mut held_sn0 = Vec::new();
+        let mut rest_segs = Vec::new();
+        for dgram in &emitted {
+            let mut slice = dgram.as_slice();
+            while !slice.is_empty() {
+                let (h, rest) = kcp_ovo::helper::KcpPacketHeader::from_bytes(&mut slice).unwrap();
+                let seg_len = kcp_ovo::helper::IKCP_OVERHEAD + h.len as usize;
+                let raw = &dgram[dgram.len() - slice.len() - kcp_ovo::helper::IKCP_OVERHEAD
+                    ..dgram.len() - slice.len() + h.len as usize];
+                if h.cmd == KcpCmd::Push && h.sn == 0 {
+                    held_sn0.push(raw.to_vec());
+                } else if h.cmd == KcpCmd::Push {
+                    rest_segs.push(raw.to_vec());
+                }
+                let _ = seg_len;
+                slice = &rest[h.len as usize..];
+            }
+        }
+        assert_eq!(held_sn0.len(), 1);
+        assert_eq!(rest_segs.len(), 40);
+
+        for (round, pair) in rest_segs.as_chunks::<2>().0.iter().enumerate() {
+            let now = if spread_ms { 100 + round as u64 } else { 100 };
+            for seg in pair {
+                receiver.kcp.borrow_mut().input(seg).unwrap();
+            }
+            let sn1 = (round * 2 + 1) as u32;
+            let sn2 = (round * 2 + 2) as u32;
+            let mut ack_dgram = common::stress::raw_packet(
+                RawHeader {
+                    conv: 1,
+                    cmd: KcpCmd::Ack as u8,
+                    wnd: 64,
+                    ts: 100,
+                    sn: sn1,
+                    una: 0,
+                    ..RawHeader::default()
+                },
+                &[],
+            );
+            ack_dgram.extend_from_slice(&common::stress::raw_packet(
+                RawHeader {
+                    conv: 1,
+                    cmd: KcpCmd::Ack as u8,
+                    wnd: 64,
+                    ts: 100,
+                    sn: sn2,
+                    una: 0,
+                    ..RawHeader::default()
+                },
+                &[],
+            ));
+            sender.kcp.borrow_mut().current = now;
+            sender.kcp.borrow_mut().input(&ack_dgram).unwrap();
+            let res = sender.update(now).await;
+            assert!(res.is_ok(), "spread_ms={spread_ms} round={round} 误判死链: {res:?}");
+        }
+
+        assert!(
+            sender.kcp.borrow().snd_buf.front().unwrap().xmit < 20,
+            "spread_ms={spread_ms} SN0 重传次数不应接近 dead_link"
+        );
+
+        // 放回延迟的 SN0，全部 41 段必须逐字节交付
+        receiver.kcp.borrow_mut().input(&held_sn0[0]).unwrap();
+        for expected in &payloads {
+            let got = receiver.kcp.borrow_mut().recv().unwrap();
+            assert_eq!(&got[..], &expected[..]);
+        }
+    }
 }
 
 /// 稳态 recv() 不产生冗余 WINS，满窗恢复或 rcv_nxt 推进时必发 WINS
