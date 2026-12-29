@@ -407,6 +407,7 @@ cargo llvm-cov --workspace --all-features --summary-only   # 覆盖率需 >= 80%
 | BUG-45 | 库无条件声明全局 mimalloc | 库集成 | 下游自选全局分配器时编译失败，关闭默认 feature 也无法避开 | `src/lib.rs`、`Cargo.toml` 移除分配器声明和依赖 |
 | BUG-46 | normal/fast 超时退避语义反转，期限使用旧 RTO | 重传时序 | 普通模式不累加、快速模式翻倍，连续丢包恢复不符合配置契约 | `kcp.rs::flush`：普通模式加 `max(rto, rx_rto)`，快速模式加 `rto/2`，饱和累加并限幅后安排下一期限 |
 | BUG-47 | 客户端 output 忽略 UDP send 的内层错误 | 高层输出 | 系统拒绝的 UDP 输出被报成成功，协议状态和等待结果失真 | `stream.rs::send_udp` 保留 socket 错误，后台输出失败退出并唤醒等待者 |
+| BUG-48 | Tickless 模式下 `KcpStream` / `KcpListener` 收包输入前未同步 `kcp.current` | RTT 采样 | 非零 RTT 链路上 ACK 采样坍缩为 `0ms`、`rx_rto` 锁死 `30ms`，触发假超时重传 | `stream.rs::recv_client_batch`、`ListenerLoop::handle_udp_batch` 收包输入前按批次同步 `kcp.current` |
 | BUG-48 | `ACK` 报文填充本地时钟而非回显对端 `Push.ts` | 协议互通 | 与依赖 `ACK.ts` 计算 RTT 的上游 `c-kcp` 跨时钟偏移互通时，对端 RTT/RTO 锁死或永不更新 | `kcp.rs`：`acklist` 成对保存 `(sn, ts)`，`KcpCmd::Ack` 原样回显对端 `ts` |
 
 其中 BUG-9、BUG-10、BUG-18、BUG-19、BUG-24、BUG-25、BUG-27 属于「线上会永久卡死、
@@ -516,6 +517,7 @@ panic 或静默丢数据」的严重级缺陷，BUG-13、BUG-14、BUG-17、BUG-2
 | BUG-45 | 集成测试 crate 显式声明 System 全局分配器，默认与无默认 feature 均须编译通过 | `tests/api_contract.rs`、Rust CI 与 Release 工作流 |
 | BUG-46 | `normal_timeout_backoff_uses_new_deadline`、`fast_timeout_backoff_uses_new_deadline`、`timeout_backoff_is_bounded_and_obeys_dead_link`、`timeout_and_fastack_are_exclusive_and_ack_recovery_preserves_rtt`、`backoff_modes_deliver_on_clean_burst_and_blackout_links` | `tests/retransmit.rs` |
 | BUG-47 | `udp_output_preserves_socket_error`（65508 字节 UDP 确定报错）、`stopped_stream_worker_wakes_confirmation_waiter` | `src/stream.rs` |
+| BUG-48 | `delayed_link_samples_real_rtt_for_client_and_listener` | `tests/stream_diagnostics.rs` |
 | BUG-48 | `ack_echoes_peer_push_timestamp_across_clock_skew` | `tests/timing.rs` |
 
 #### 三、维护规则
@@ -630,7 +632,7 @@ CI 与发布校验必须覆盖全 feature 和 `--no-default-features` 两种配�
 ### 10.11 高层协议配置契约
 
 - `StreamConfig` 只配置后台传输和会话生命周期；其字段保持兼容。显式协议参数通过 `connect_with_kcp_config` / `bind_with_kcp_config` 传入，旧入口保留 fast 默认值。
-- 高层接口只支持消息模式；构造时校验 UDP MTU `29..=65507` 和非零窗口，所有发送入口必须与后台控制块使用同一 MSS 的 255 分片校验。不得在后台才发现超限发送。
+- 高层接口只支持消息模式；构造时校验 UDP MTU `25..=65507` 和非零窗口，所有发送入口必须与后台控制块使用同一 MSS 的 255 分片校验。不得在后台才发现超限发送。
 - `tests/stream_config.rs` 用真实 UDP 抓包验证 MTU、窗口与旧默认行为，覆盖非对称配置、拒绝后恢复、最大消息、受损链路及 20 客户端超过 1 MiB 的分块传输；非对称 MTU 下两端 `drain` 黑洞超时后须恢复精确收发与确认。新增协议组合同步加入 `tests/common/stress.rs::config_matrix()`。
 - `tests/common/udp.rs` 统一提供固定种子网络损伤及按报文过滤的回环代理，所有网络测试使用有界超时并清理后台任务；固定种子不保证操作系统调度顺序固定。
 
