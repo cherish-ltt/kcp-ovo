@@ -213,6 +213,7 @@ async fn run_sender(
             biased;
             res = sock.recv(&mut buf) => {
                 let n = res.expect("sender recv");
+                sender.current = current_millis();
                 sender.input(&buf[..n]).expect("sender input");
                 drain_socket_input(&sock, &mut sender, &mut buf, 255);
             }
@@ -282,6 +283,7 @@ async fn handshake_loopback(
 
     while sender.waitsnd() > 0 {
         let n = sender_sock.recv(&mut buf).await.expect("handshake sender recv");
+        sender.current = current_millis();
         sender.input(&buf[..n]).expect("handshake sender input");
         drain_socket_input(sender_sock, sender, &mut buf, 16);
     }
