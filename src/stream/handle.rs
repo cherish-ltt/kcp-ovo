@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,11 +13,37 @@ use super::state::{Lifecycle, SendCommand, drain, stopped};
 use crate::core::kcp::Kcp;
 use crate::{KcpError, KcpResult};
 
-/// 监听器命令到达精准唤醒器：记录有待处理命令的会话地址并唤醒单任务事件循环。
+/// 监听器命令到达精准唤醒器：结合每会话边沿去重标记，将多发送端突发压缩为单次入队并低竞争唤醒事件循环。
 #[derive(Clone)]
 pub(super) struct CommandWake {
     addrs: Arc<Mutex<Vec<SocketAddr>>>,
     notify: Arc<Notify>,
+}
+
+/// 单会话唤醒去重令牌：仅在 `false -> true` 边沿向共享队列推送一次地址，避免同会话并发突发争锁与重复堆积。
+#[derive(Clone)]
+pub(super) struct SessionWake {
+    wake: CommandWake,
+    addr: SocketAddr,
+    queued: Arc<AtomicBool>,
+}
+
+impl SessionWake {
+    pub(super) fn new(wake: CommandWake, addr: SocketAddr) -> Self {
+        Self { wake, addr, queued: Arc::new(AtomicBool::new(false)) }
+    }
+
+    #[inline]
+    pub(super) fn trigger(&self) {
+        if !self.queued.load(Ordering::Acquire) && !self.queued.swap(true, Ordering::AcqRel) {
+            self.wake.push(self.addr);
+        }
+    }
+
+    #[inline]
+    pub(super) fn arm_flag(&self) -> Arc<AtomicBool> {
+        self.queued.clone()
+    }
 }
 
 impl CommandWake {
@@ -25,7 +52,7 @@ impl CommandWake {
     }
 
     #[inline]
-    pub(super) fn wake(&self, addr: SocketAddr) {
+    pub(super) fn push(&self, addr: SocketAddr) {
         self.addrs.lock().expect("wake lock poisoned").push(addr);
         self.notify.notify_one();
     }
@@ -33,10 +60,18 @@ impl CommandWake {
     pub(super) fn take_into(&self, out: &mut Vec<SocketAddr>) {
         let mut guard = self.addrs.lock().expect("wake lock poisoned");
         out.append(&mut guard);
+        if guard.capacity() > 64 {
+            guard.shrink_to(64);
+        }
     }
 
     pub(super) async fn notified(&self) {
         self.notify.notified().await;
+    }
+
+    #[cfg(test)]
+    pub(super) fn queued_len(&self) -> usize {
+        self.addrs.lock().expect("wake lock poisoned").len()
     }
 }
 
@@ -46,7 +81,7 @@ pub struct KcpSender {
     pub(super) channel: Sender<SendCommand>,
     pub(super) lifecycle: Arc<Lifecycle>,
     pub(super) mss: usize,
-    pub(super) wake: Option<(CommandWake, SocketAddr)>,
+    pub(super) wake: Option<SessionWake>,
 }
 
 impl KcpSender {
@@ -62,17 +97,48 @@ impl KcpSender {
         }
     }
 
-    /// 尝试入队；队满或连接终止时明确报错。
+    /// 接管独立载荷缓冲区并等待有界队列空间入队（零拷贝路径，避免为调用方已持有的 `Vec<u8>` 再次分配拷贝）。
+    pub fn send_owned(
+        &self,
+        data: Vec<u8>,
+    ) -> impl Future<Output = KcpResult<()>> + Send + 'static + use<> {
+        let request = self.prepare_owned(data);
+        async move {
+            let (sender, data) = request?;
+            sender.enqueue(SendCommand::Data(data)).await
+        }
+    }
+
+    /// 尝试入队；队满或连接终止时明确报错（先预留槽位再复制载荷，满队拒绝零载荷分配）。
     pub fn try_send(&self, data: &[u8]) -> KcpResult<()> {
-        let (sender, data) = self.prepare(data)?;
-        sender.lifecycle.with_open(|| {
-            sender
-                .channel
-                .try_send(SendCommand::Data(data))
-                .map_err(|e| KcpError::IoError(format!("stream try send err:{e}")))
-        })??;
-        sender.notify_wake();
+        self.lifecycle.ensure_open()?;
+        Kcp::validate_send_size(data.len(), self.mss, false)?;
+        let permit = self
+            .channel
+            .try_reserve()
+            .map_err(|e| KcpError::IoError(format!("stream try send err:{e}")))?;
+        self.lifecycle.with_open(|| permit.send(SendCommand::Data(data.to_vec())))?;
+        self.notify_wake();
         Ok(())
+    }
+
+    /// 接管独立载荷缓冲区并尝试非阻塞入队；先校验长度并 `try_reserve()` 预留槽位再提交，零载荷拷贝。
+    pub fn try_send_owned(&self, data: Vec<u8>) -> KcpResult<()> {
+        self.lifecycle.ensure_open()?;
+        Kcp::validate_send_size(data.len(), self.mss, false)?;
+        let permit = self
+            .channel
+            .try_reserve()
+            .map_err(|e| KcpError::IoError(format!("stream try send err:{e}")))?;
+        self.lifecycle.with_open(|| permit.send(SendCommand::Data(data)))?;
+        self.notify_wake();
+        Ok(())
+    }
+
+    /// 查询当前连接单条消息允许的最大字节数（`255 * mss`）。
+    #[inline]
+    pub fn max_message_size(&self) -> usize {
+        self.mss * u8::MAX as usize
     }
 
     /// 等待屏障前成功入队的数据获得 KCP 确认，并输出待发 ACK/窗口通告。
@@ -84,15 +150,21 @@ impl KcpSender {
     }
 
     fn prepare(&self, data: &[u8]) -> KcpResult<(Self, Vec<u8>)> {
-        self.lifecycle.with_open(|| ())?;
+        self.lifecycle.ensure_open()?;
         Kcp::validate_send_size(data.len(), self.mss, false)?;
         Ok((self.clone(), data.to_vec()))
     }
 
+    fn prepare_owned(&self, data: Vec<u8>) -> KcpResult<(Self, Vec<u8>)> {
+        self.lifecycle.ensure_open()?;
+        Kcp::validate_send_size(data.len(), self.mss, false)?;
+        Ok((self.clone(), data))
+    }
+
     #[inline]
     fn notify_wake(&self) {
-        if let Some((wake, addr)) = &self.wake {
-            wake.wake(*addr);
+        if let Some(wake) = &self.wake {
+            wake.trigger();
         }
     }
 
@@ -132,6 +204,29 @@ impl KcpListenerSender {
         }
     }
 
+    /// 调用时捕获当前会话并接管独立载荷缓冲区入队（零拷贝路径）。
+    pub fn send_owned_to(
+        &self,
+        data: Vec<u8>,
+        addr: SocketAddr,
+    ) -> impl Future<Output = KcpResult<()>> + Send + 'static + use<> {
+        let request = self.target(addr).and_then(|sender| sender.prepare_owned(data));
+        async move {
+            let (sender, data) = request?;
+            sender.enqueue(SendCommand::Data(data)).await
+        }
+    }
+
+    /// 尝试向当前已有会话非阻塞发送数据（先预留槽位再复制载荷，满队拒绝零载荷分配）。
+    pub fn try_send_to(&self, data: &[u8], addr: SocketAddr) -> KcpResult<()> {
+        self.target(addr)?.try_send(data)
+    }
+
+    /// 尝试向当前已有会话非阻塞发送独立载荷缓冲区（先校验长度并 `try_reserve()` 预留槽位再提交）。
+    pub fn try_send_owned_to(&self, data: Vec<u8>, addr: SocketAddr) -> KcpResult<()> {
+        self.target(addr)?.try_send_owned(data)
+    }
+
     /// 调用时绑定当前会话的确认屏障，期限及成功语义与 [`KcpSender::drain`] 相同。
     pub fn drain_to(
         &self,
@@ -142,7 +237,7 @@ impl KcpListenerSender {
     }
 
     fn target(&self, addr: SocketAddr) -> KcpResult<KcpSender> {
-        self.lifecycle.with_open(|| ())?;
+        self.lifecycle.ensure_open()?;
         self.clients
             .get(&addr)
             .map(|client| client.sender.clone())
@@ -168,7 +263,7 @@ pub(super) async fn close_session(
     addr: SocketAddr,
     target: Option<u64>,
 ) -> KcpResult<bool> {
-    lifecycle.with_open(|| ())?;
+    lifecycle.ensure_open()?;
     let Some(target) = target else { return Ok(false) };
     let (completed, result) = oneshot::channel();
     let permit = lifecycle.reserve_open(&sender, "listener stopped").await?;
@@ -381,7 +476,10 @@ mod tests {
             recv_rx,
             close_tx,
             local_addr: addr,
+            mss: 1376,
+            session_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             lifecycle: lifecycle.clone(),
+            timer_wakeups: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
         for id in 0..1000 {
             let (session, _) = client(id);
@@ -426,5 +524,48 @@ mod tests {
             assert!(previous.upgrade().is_none(), "closed instance retained historical state");
             assert!(clients.is_empty());
         }
+    }
+
+    #[test]
+    fn command_wake_deduplicates_concurrent_bursts_and_never_loses_wakeups() {
+        use std::sync::Barrier;
+
+        let wake = CommandWake::new();
+        let addr: SocketAddr = "127.0.0.1:4242".parse().unwrap();
+        let session_wake = SessionWake::new(wake.clone(), addr);
+        let flag = session_wake.arm_flag();
+
+        // 4 个发送线程并发向同一会话触发 10000 次突发唤醒，队列中只应存在 1 条去重记录。
+        let barrier = Arc::new(Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let sw = session_wake.clone();
+                let b = barrier.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    for _ in 0..10_000 {
+                        sw.trigger();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(wake.queued_len(), 1);
+
+        let mut drained = Vec::new();
+        wake.take_into(&mut drained);
+        assert_eq!(drained, vec![addr]);
+        assert_eq!(wake.queued_len(), 0);
+
+        // 消费前清标志，随后再次突发仍必须能重新入队，保证不丢唤醒。
+        flag.store(false, Ordering::Release);
+        session_wake.trigger();
+        session_wake.trigger();
+        assert_eq!(wake.queued_len(), 1);
+        drained.clear();
+        wake.take_into(&mut drained);
+        assert_eq!(drained, vec![addr]);
     }
 }

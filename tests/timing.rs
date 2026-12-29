@@ -849,3 +849,546 @@ async fn ack_without_una_does_not_shrink_queue() {
     assert_eq!(sink.kcp.borrow().snd_buf.len(), 4, "una 未推进时，未确认段不得被逐一删除");
     assert_eq!(sink.kcp.borrow().nsnd_buf, 4);
 }
+
+/// 解析数据报内的所有段头
+fn decode_headers(datagrams: &[Vec<u8>]) -> Vec<kcp_ovo::helper::KcpPacketHeader> {
+    let mut headers = Vec::new();
+    for dgram in datagrams {
+        let mut slice = dgram.as_slice();
+        while !slice.is_empty() {
+            let (header, rest) = kcp_ovo::helper::KcpPacketHeader::from_bytes(&mut slice).unwrap();
+            let len = header.len as usize;
+            headers.push(header);
+            slice = &rest[len..];
+        }
+    }
+    headers
+}
+
+/// 跨 ±60,000 ms 时钟偏移时，ACK 必须原样回显对端 Push.ts，Wask/Wins 保持本地时钟
+#[tokio::test]
+async fn ack_echoes_peer_push_timestamp_across_clock_skew() {
+    let rtt_ms = 40u32;
+    for (sender_clock, receiver_clock) in [(100_000u64, 40_000u64), (1_000u64, 61_000u64)] {
+        let mut receiver = Sink::new(KcpConfig::fast_mode());
+
+        // 发送方在三个不同时刻发出的乱序与重复 Push 段
+        let pushes = [
+            (0u32, sender_clock as u32),
+            (2u32, (sender_clock + 15) as u32),
+            (0u32, (sender_clock + 25) as u32),
+        ];
+        for &(sn, ts) in &pushes {
+            let pkt = common::stress::raw_packet(
+                RawHeader {
+                    conv: 1,
+                    cmd: KcpCmd::Push as u8,
+                    wnd: 128,
+                    ts,
+                    sn,
+                    una: 0,
+                    ..RawHeader::default()
+                },
+                b"ping",
+            );
+            receiver.kcp.borrow_mut().input(&pkt).unwrap();
+        }
+        // 同时触发一次 Wask 与 Wins 控制段，确认非 ACK 控制段仍使用接收端本地时钟
+        let wask_req = common::stress::raw_packet(
+            RawHeader {
+                conv: 1,
+                cmd: KcpCmd::Wask as u8,
+                wnd: 0,
+                ts: sender_clock as u32,
+                ..RawHeader::default()
+            },
+            &[],
+        );
+        receiver.kcp.borrow_mut().input(&wask_req).unwrap();
+        receiver.update(receiver_clock).await.unwrap();
+
+        let headers = decode_headers(&receiver.emitted());
+        let acks: Vec<(u32, u32)> =
+            headers.iter().filter(|h| h.cmd == KcpCmd::Ack).map(|h| (h.sn, h.ts)).collect();
+        assert_eq!(acks, pushes, "每条 ACK 必须按顺序原样回显对应 Push 的时间戳");
+
+        // 模拟对端收到 ACK 后用自身时钟计算 RTT，结果应与链路 RTT 一致
+        let sender_arrive = (sender_clock as u32).wrapping_add(rtt_ms);
+        let measured_rtt = sender_arrive.wrapping_sub(acks[0].1) as i32;
+        assert_eq!(measured_rtt, rtt_ms as i32);
+
+        let non_ack_ctrl: Vec<_> =
+            headers.iter().filter(|h| matches!(h.cmd, KcpCmd::Wask | KcpCmd::Wins)).collect();
+        assert!(!non_ack_ctrl.is_empty(), "应发出 Wask/Wins 控制段");
+        for h in non_ack_ctrl {
+            assert_eq!(h.ts, receiver_clock as u32, "Wask/Wins 应使用本地时钟");
+        }
+    }
+}
+
+/// 队头丢包且后续段已单包确认时，跳过已确认段的 RTO 重传与死链累计且不收缩 snd_buf
+#[tokio::test]
+async fn acknowledged_segments_skip_rto_retransmit_and_dead_link_on_head_loss() {
+    let cfg = KcpConfig { fastresend: 0, nocwnd: false, ..KcpConfig::fast_mode_with_wnd(32, 32) };
+    let mut sender = Sink::new(cfg.clone());
+    let mut receiver = Sink::new(cfg);
+
+    // 预热 cwnd 与 rmt_wnd，使 8 段能一次发出
+    sender.kcp.borrow_mut().cwnd = 16;
+    sender.kcp.borrow_mut().input(&common::stress::control_packet(1, KcpCmd::Wins, 32)).unwrap();
+
+    let mss = sender.kcp.borrow().mss as usize;
+    let payloads: Vec<Vec<u8>> = (0..8u8).map(|i| vec![0xA0 + i; mss]).collect();
+    for p in &payloads {
+        sender.kcp.borrow_mut().send(p).unwrap();
+    }
+    sender.update(0).await.unwrap();
+    let initial = sender.emitted();
+    assert_eq!(initial.len(), 8);
+    assert_eq!(sender.kcp.borrow().snd_buf.len(), 8);
+
+    // 丢弃队头 sn=0，仅将 sn=1..8 送达接收端
+    for pkt in &initial[1..] {
+        receiver.kcp.borrow_mut().input(pkt).unwrap();
+    }
+    receiver.update(20).await.unwrap();
+    let acks = receiver.emitted();
+    assert!(!acks.is_empty());
+    for ack in &acks {
+        sender.kcp.borrow_mut().input(ack).unwrap();
+    }
+
+    // snd_buf 保持 8 段不收缩，sn=0 尚未确认
+    assert_eq!(sender.kcp.borrow().snd_una, 0);
+    assert_eq!(sender.kcp.borrow().snd_buf.len(), 8);
+    assert_eq!(sender.kcp.borrow().nsnd_buf, 8);
+
+    // 推进时钟越过整窗 RTO：只有队头 sn=0 应超时重传，已确认的 sn=1..8 不得重传
+    let rto_deadline = sender.kcp.borrow().snd_buf.front().unwrap().resendts;
+    sender.update(rto_deadline + 10).await.unwrap();
+    let retrans = sender.emitted()[initial.len()..].to_vec();
+    let retrans_sns: Vec<u32> = decode_headers(&retrans)
+        .into_iter()
+        .filter(|h| h.cmd == KcpCmd::Push)
+        .map(|h| h.sn)
+        .collect();
+    assert_eq!(retrans_sns, vec![0], "仅队头未确认段 sn=0 应触发 RTO 重传");
+    for seg in sender.kcp.borrow().snd_buf.iter().skip(1) {
+        assert_eq!(seg.xmit, 1, "已单包确认段 sn={} 不应累加 xmit", seg.kcp_packet.header.sn);
+    }
+
+    // 若将已确认段的 xmit 人为置为达到 dead_link 且 resendts 过期，也不得触发死链或让 check() 空转
+    let now = rto_deadline + 20;
+    let dead_link = sender.kcp.borrow().dead_link;
+    {
+        let mut kcp = sender.kcp.borrow_mut();
+        for seg in kcp.snd_buf.iter_mut().skip(1) {
+            seg.xmit = dead_link;
+            seg.resendts = 1;
+        }
+    }
+    let next_check = sender.kcp.borrow().check(now);
+    assert!(next_check > now, "已确认段的过期 resendts 不应导致 check() 返回 current 空转");
+    sender.update(now).await.expect("已确认段不应触发死链判定");
+
+    // 投递重传的 sn=0 到接收端，累计 una=8 回传后整窗干净收尾且字节精确
+    for pkt in &retrans {
+        receiver.kcp.borrow_mut().input(pkt).unwrap();
+    }
+    receiver.update(now + 20).await.unwrap();
+    for ack in &receiver.emitted()[acks.len()..] {
+        sender.kcp.borrow_mut().input(ack).unwrap();
+    }
+    assert_eq!(sender.kcp.borrow().snd_una, 8);
+    assert_eq!(sender.kcp.borrow().waitsnd(), 0);
+    for expected in &payloads {
+        assert_eq!(&receiver.kcp.borrow_mut().recv().unwrap(), expected);
+    }
+}
+
+/// 队头段收到未推进 una 的单包 ACK 时仍须保留 RTO 重传兜底，避免后续 Wins 丢失造成永久卡死
+#[tokio::test]
+async fn head_segment_retains_rto_retransmit_when_una_does_not_advance() {
+    let cfg = KcpConfig { fastresend: 0, nocwnd: true, ..KcpConfig::fast_mode_with_wnd(32, 32) };
+    let mut sender = Sink::new(cfg);
+    sender.kcp.borrow_mut().input(&common::stress::control_packet(1, KcpCmd::Wins, 32)).unwrap();
+
+    let mss = sender.kcp.borrow().mss as usize;
+    sender.kcp.borrow_mut().send(&vec![0x5Au8; mss * 2]).unwrap();
+    sender.update(0).await.unwrap();
+    let initial = sender.emitted();
+    assert_eq!(initial.len(), 2);
+
+    // 模拟对端因接收背压返回 ACK(sn=0, una=0) 与 ACK(sn=1, una=0)，una 尚未推进
+    for sn in [0u32, 1u32] {
+        let ack = common::stress::raw_packet(
+            RawHeader {
+                conv: 1,
+                cmd: KcpCmd::Ack as u8,
+                wnd: 32,
+                sn,
+                una: 0,
+                ..RawHeader::default()
+            },
+            &[],
+        );
+        sender.kcp.borrow_mut().input(&ack).unwrap();
+    }
+
+    let rto_deadline = sender.kcp.borrow().snd_buf.front().unwrap().resendts;
+    sender.update(rto_deadline + 10).await.unwrap();
+    let retrans = sender.emitted()[initial.len()..].to_vec();
+    let retrans_sns: Vec<u32> = decode_headers(&retrans)
+        .into_iter()
+        .filter(|h| h.cmd == KcpCmd::Push)
+        .map(|h| h.sn)
+        .collect();
+    assert_eq!(retrans_sns, vec![0], "队头 sn=0 必须保留 RTO 重传，非队头 sn=1 跳过重传");
+
+    // 推进 una=1 后，原非队头 sn=1 成为新队头，也必须恢复 RTO 重传调度
+    let ack_una1 = common::stress::raw_packet(
+        RawHeader {
+            conv: 1,
+            cmd: KcpCmd::Ack as u8,
+            wnd: 32,
+            sn: 0,
+            una: 1,
+            ..RawHeader::default()
+        },
+        &[],
+    );
+    sender.kcp.borrow_mut().input(&ack_una1).unwrap();
+    assert_eq!(sender.kcp.borrow().snd_una, 1);
+
+    let before_head1 = sender.emitted().len();
+    let head1_deadline = sender.kcp.borrow().snd_buf.front().unwrap().resendts;
+    sender.update(head1_deadline.max(rto_deadline + 20) + 10).await.unwrap();
+    let retrans_head1: Vec<u32> = decode_headers(&sender.emitted()[before_head1..])
+        .into_iter()
+        .filter(|h| h.cmd == KcpCmd::Push)
+        .map(|h| h.sn)
+        .collect();
+    assert_eq!(retrans_head1, vec![1], "新队头 sn=1 在 una 未覆盖前必须恢复 RTO 重传");
+}
+
+/// 重复 PUSH 或窗外 PUSH 携带合法 una 时，仍必须立即推进 snd_una，不得因早退漏确认
+#[tokio::test]
+async fn duplicate_or_out_of_window_push_still_advances_una() {
+    let mut sink = Sink::new(KcpConfig::fast_mode_with_wnd(16, 4));
+    sink.kcp.borrow_mut().input(&common::stress::control_packet(1, KcpCmd::Wins, 16)).unwrap();
+    sink.kcp.borrow_mut().send(b"seg0").unwrap();
+    sink.kcp.borrow_mut().send(b"seg1").unwrap();
+    sink.update(0).await.unwrap();
+    assert_eq!(sink.kcp.borrow().snd_una, 0);
+    assert_eq!(sink.kcp.borrow().nsnd_buf, 2);
+
+    // 先接收 sn=0 推进本地 rcv_nxt=1
+    sink.kcp.borrow_mut().input(&push_packet(1, 0, b"in0")).unwrap();
+    assert_eq!(sink.kcp.borrow().rcv_nxt, 1);
+
+    // 收到重复 PUSH(sn=0) 且携带 una=1：snd_una 必须立即推进到 1
+    let dup_push = common::stress::raw_packet(
+        RawHeader {
+            conv: 1,
+            cmd: KcpCmd::Push as u8,
+            wnd: 16,
+            sn: 0,
+            una: 1,
+            ..RawHeader::default()
+        },
+        b"in0",
+    );
+    sink.kcp.borrow_mut().input(&dup_push).unwrap();
+    assert_eq!(sink.kcp.borrow().snd_una, 1, "重复 PUSH 携带的合法 una=1 不得被早退跳过");
+    assert_eq!(sink.kcp.borrow().nsnd_buf, 1);
+
+    // 收到窗外 PUSH(sn=100, rcv_wnd=4) 且携带 una=2：snd_una 必须立即推进到 2
+    let oow_push = common::stress::raw_packet(
+        RawHeader {
+            conv: 1,
+            cmd: KcpCmd::Push as u8,
+            wnd: 16,
+            sn: 100,
+            una: 2,
+            ..RawHeader::default()
+        },
+        b"oow",
+    );
+    sink.kcp.borrow_mut().input(&oow_push).unwrap();
+    assert_eq!(sink.kcp.borrow().snd_una, 2, "窗外 PUSH 携带的合法 una=2 不得被早退跳过");
+    assert_eq!(sink.kcp.borrow().nsnd_buf, 0);
+}
+
+/// 按 check() 返回的 ts_probe 时刻调用 update() 必须触发窗口探测并推进下一次检查时刻，不得自旋
+#[tokio::test]
+async fn check_probe_deadline_executes_probe_without_spinning() {
+    let mut sink = Sink::new(KcpConfig { interval: 100, ..KcpConfig::default() });
+    // t=20 首次 update：发送 Wask 并安排 ts_probe = 5020, ts_flush = 120
+    sink.update(20).await.unwrap();
+    assert_eq!(sink.count_cmd(KcpCmd::Wask), 1);
+    let ts_probe = sink.kcp.borrow().ts_probe;
+    assert_eq!(ts_probe, 5020);
+
+    // 在 t=5000 触发常规 interval update：ts_flush 推进到 5100（越过 ts_probe=5020）
+    sink.clear();
+    sink.update(5000).await.unwrap();
+    assert_eq!(sink.count_cmd(KcpCmd::Wask), 0);
+
+    // check(5000) 返回 ts_probe=5020；到点调用 update(5020) 必须立刻发出 Wask 且不再返回 5020
+    let next = sink.kcp.borrow().check(5000);
+    assert_eq!(next, ts_probe);
+    sink.update(next).await.unwrap();
+    assert_eq!(sink.count_cmd(KcpCmd::Wask), 1, "到达 check() 返回的探测时刻必须发出 Wask");
+    let after = sink.kcp.borrow().check(next);
+    assert!(after > next, "触发探测后 check({next}) 必须前移，实际返回 {after}");
+}
+
+/// 同毫秒乱序 ACK 触发 fast_due 后，check() 必须返回 current 且同毫秒 update() 立即快速重传；
+/// 普通待发 ACK 仍遵循 ts_flush，且同毫秒连续乱序 ACK 不会将单段刷爆 dead_link。
+#[tokio::test]
+async fn fast_due_triggers_same_ms_retransmit_and_respects_throttling() {
+    let config = KcpConfig {
+        nodelay: true,
+        interval: 100,
+        fastresend: 2,
+        nocwnd: true,
+        snd_wnd: 64,
+        rcv_wnd: 64,
+        ..KcpConfig::default()
+    };
+    let mut sink = Sink::new(config);
+    sink.kcp.borrow_mut().input(&common::stress::control_packet(1, KcpCmd::Wins, 64)).unwrap();
+
+    for i in 0..8u8 {
+        sink.kcp.borrow_mut().send(&[i; 16]).unwrap();
+    }
+    sink.update(100).await.unwrap();
+    assert_eq!(sink.count_cmd(KcpCmd::Push), 8);
+    // interval=100 -> ts_flush = 200
+    assert_eq!(sink.kcp.borrow().ts_flush, 200);
+
+    // 普通待发 ACK（无 fast_due）：check(100) 必须仍遵循 ts_flush，不得立即返回 100
+    sink.kcp.borrow_mut().input(&push_packet(1, 0, b"inbound")).unwrap();
+    assert!(sink.kcp.borrow().check(100) > 100, "普通待发 ACK 仍应遵循 ts_flush 调度");
+
+    // 同一毫秒 t=100 收到 sn=1, 2 的乱序 ACK（una=0）：sn=0 触发 fast_due
+    for sn in [1u32, 2] {
+        let ack = common::stress::raw_packet(
+            RawHeader {
+                conv: 1,
+                cmd: KcpCmd::Ack as u8,
+                wnd: 64,
+                ts: 100,
+                sn,
+                una: 0,
+                ..RawHeader::default()
+            },
+            &[],
+        );
+        sink.kcp.borrow_mut().input(&ack).unwrap();
+    }
+
+    assert_eq!(sink.kcp.borrow().check(100), 100, "fast_due 挂起时 check(100) 必须立刻返回 100");
+
+    sink.clear();
+    sink.update(100).await.unwrap();
+    let retrans: Vec<u32> = decode_headers(&sink.emitted())
+        .into_iter()
+        .filter(|h| h.cmd == KcpCmd::Push)
+        .map(|h| h.sn)
+        .collect();
+    assert_eq!(retrans, vec![0], "同毫秒 update(100) 必须立即快速重传 sn=0");
+
+    // 同毫秒继续涌入多批同轮首发 ACK（ts=100）：受轮次时间戳门控保护，不得再次累加 fastack 或刷爆 dead_link
+    for batch in [[3u32, 4], [5, 6], [6, 7], [5, 7]] {
+        for sn in batch {
+            let ack = common::stress::raw_packet(
+                RawHeader {
+                    conv: 1,
+                    cmd: KcpCmd::Ack as u8,
+                    wnd: 64,
+                    ts: 100,
+                    sn,
+                    una: 0,
+                    ..RawHeader::default()
+                },
+                &[],
+            );
+            sink.kcp.borrow_mut().input(&ack).unwrap();
+        }
+        sink.update(100).await.expect("同轮连续乱序 ACK 不得误触发 dead_link");
+    }
+
+    let xmit_same_ms = sink.kcp.borrow().snd_buf.front().unwrap().xmit;
+    assert!(
+        xmit_same_ms <= 3,
+        "同轮旧 ACK 不得反复推高已快重传段的 xmit，实际 xmit={xmit_same_ms}"
+    );
+    assert!(sink.kcp.borrow().check(100) > 100, "无新轮次 ACK 证据时 check(100) 不得自旋");
+
+    // 验证 parse_una 弹出已达快重传阈值的段后，max_fastack 同步刷新，check() 不再误返 current 空刷
+    sink.kcp.borrow_mut().snd_buf.front_mut().unwrap().fastack = 2;
+    sink.kcp
+        .borrow_mut()
+        .input(&common::stress::raw_packet(
+            RawHeader {
+                conv: 1,
+                cmd: KcpCmd::Ack as u8,
+                wnd: 64,
+                ts: 101,
+                sn: 0,
+                una: 1,
+                ..RawHeader::default()
+            },
+            &[],
+        ))
+        .unwrap();
+    assert!(
+        sink.kcp.borrow().check(101) > 101,
+        "parse_una 弹出高 fastack 队头后 check(101) 不得误返 101"
+    );
+}
+
+/// 41 段突发延迟 SN0 + 20 份同轮首发双 ACK（同毫秒与跨 20ms 两种形态）：
+/// 绝不误判死链，放回 SN0 后 41 段逐字节交付。
+#[tokio::test]
+async fn burst_41_segments_delayed_sn0_does_not_false_dead_link() {
+    for spread_ms in [false, true] {
+        let cfg = KcpConfig {
+            nodelay: true,
+            interval: 10,
+            fastresend: 2,
+            nocwnd: true,
+            snd_wnd: 64,
+            rcv_wnd: 64,
+            ..KcpConfig::default()
+        };
+        let mut sender = Sink::new(cfg.clone());
+        let receiver = Sink::new(cfg);
+        sender
+            .kcp
+            .borrow_mut()
+            .input(&common::stress::control_packet(1, KcpCmd::Wins, 64))
+            .unwrap();
+
+        let payloads: Vec<Vec<u8>> = (0..41u8).map(|i| vec![i; 64]).collect();
+        for p in &payloads {
+            sender.kcp.borrow_mut().send(p).unwrap();
+        }
+        sender.update(100).await.unwrap();
+        let emitted = sender.emitted();
+
+        // 扣留 SN0，将 SN1..40 拆成 20 份双段送入 receiver，回传 20 份 ts=100 的双 ACK
+        let mut held_sn0 = Vec::new();
+        let mut rest_segs = Vec::new();
+        for dgram in &emitted {
+            let mut slice = dgram.as_slice();
+            while !slice.is_empty() {
+                let (h, rest) = kcp_ovo::helper::KcpPacketHeader::from_bytes(&mut slice).unwrap();
+                let seg_len = kcp_ovo::helper::IKCP_OVERHEAD + h.len as usize;
+                let raw = &dgram[dgram.len() - slice.len() - kcp_ovo::helper::IKCP_OVERHEAD
+                    ..dgram.len() - slice.len() + h.len as usize];
+                if h.cmd == KcpCmd::Push && h.sn == 0 {
+                    held_sn0.push(raw.to_vec());
+                } else if h.cmd == KcpCmd::Push {
+                    rest_segs.push(raw.to_vec());
+                }
+                let _ = seg_len;
+                slice = &rest[h.len as usize..];
+            }
+        }
+        assert_eq!(held_sn0.len(), 1);
+        assert_eq!(rest_segs.len(), 40);
+
+        for (round, pair) in rest_segs.as_chunks::<2>().0.iter().enumerate() {
+            let now = if spread_ms { 100 + round as u64 } else { 100 };
+            for seg in pair {
+                receiver.kcp.borrow_mut().input(seg).unwrap();
+            }
+            let sn1 = (round * 2 + 1) as u32;
+            let sn2 = (round * 2 + 2) as u32;
+            let mut ack_dgram = common::stress::raw_packet(
+                RawHeader {
+                    conv: 1,
+                    cmd: KcpCmd::Ack as u8,
+                    wnd: 64,
+                    ts: 100,
+                    sn: sn1,
+                    una: 0,
+                    ..RawHeader::default()
+                },
+                &[],
+            );
+            ack_dgram.extend_from_slice(&common::stress::raw_packet(
+                RawHeader {
+                    conv: 1,
+                    cmd: KcpCmd::Ack as u8,
+                    wnd: 64,
+                    ts: 100,
+                    sn: sn2,
+                    una: 0,
+                    ..RawHeader::default()
+                },
+                &[],
+            ));
+            sender.kcp.borrow_mut().current = now;
+            sender.kcp.borrow_mut().input(&ack_dgram).unwrap();
+            let res = sender.update(now).await;
+            assert!(res.is_ok(), "spread_ms={spread_ms} round={round} 误判死链: {res:?}");
+        }
+
+        assert!(
+            sender.kcp.borrow().snd_buf.front().unwrap().xmit < 20,
+            "spread_ms={spread_ms} SN0 重传次数不应接近 dead_link"
+        );
+
+        // 放回延迟的 SN0，全部 41 段必须逐字节交付
+        receiver.kcp.borrow_mut().input(&held_sn0[0]).unwrap();
+        for expected in &payloads {
+            let got = receiver.kcp.borrow_mut().recv().unwrap();
+            assert_eq!(&got[..], &expected[..]);
+        }
+    }
+}
+
+/// 稳态 recv() 不产生冗余 WINS，满窗恢复或 rcv_nxt 推进时必发 WINS
+#[tokio::test]
+async fn steady_recv_omits_redundant_wins_while_recovery_or_rcv_nxt_advance_emits_wins() {
+    let mut sink = Sink::new(KcpConfig::fast_mode_with_wnd(16, 4));
+    sink.update(0).await.unwrap();
+    sink.clear();
+
+    // 场景 A：稳态（nrcv_que=1 < rcv_wnd=4），recv() 后不得产生冗余 WINS
+    sink.kcp.borrow_mut().input(&push_packet(1, 0, b"m0")).unwrap();
+    let msg0 = sink.kcp.borrow_mut().recv().unwrap();
+    assert_eq!(&msg0[..], b"m0");
+    sink.update(100).await.unwrap();
+    assert_eq!(sink.count_cmd(KcpCmd::Wins), 0, "稳态未满窗读取不应触发冗余 WINS");
+
+    // 场景 B：填满接收队列（nrcv_que=4 == rcv_wnd=4），recv() 消费后必须触发 WINS
+    for sn in 1..=4u32 {
+        sink.kcp.borrow_mut().input(&push_packet(1, sn, &[sn as u8; 4])).unwrap();
+    }
+    assert_eq!(sink.kcp.borrow().nrcv_que, 4);
+    let _ = sink.kcp.borrow_mut().recv().unwrap();
+    assert_eq!(sink.kcp.borrow().nrcv_que, 3);
+    sink.clear();
+    sink.update(200).await.unwrap();
+    assert_eq!(sink.count_cmd(KcpCmd::Wins), 1, "满窗恢复后必须发出 WINS 通知对端");
+
+    // 场景 C：队列已满且有后续连续段滞留在 rcv_buf，recv() 腾出空位推进 rcv_nxt 后必须发 WINS
+    // 当前 rcv_queue 有 sn=2,3,4（nrcv_que=3），再收 sn=5（填满 nrcv_que=4）和 sn=6（滞留在 rcv_buf）
+    sink.kcp.borrow_mut().input(&push_packet(1, 5, b"m5")).unwrap();
+    sink.kcp.borrow_mut().input(&push_packet(1, 6, b"m6")).unwrap();
+    assert_eq!(sink.kcp.borrow().nrcv_que, 4);
+    assert_eq!(sink.kcp.borrow().rcv_nxt, 6);
+
+    // 连续读 2 条，sn=6 得以从 rcv_buf 搬入 rcv_queue，rcv_nxt 推进至 7 且 nrcv_que=3 < 4
+    let _ = sink.kcp.borrow_mut().recv().unwrap();
+    let _ = sink.kcp.borrow_mut().recv().unwrap();
+    assert_eq!(sink.kcp.borrow().rcv_nxt, 7);
+    assert_eq!(sink.kcp.borrow().nrcv_que, 3);
+    sink.clear();
+    sink.update(300).await.unwrap();
+    assert_eq!(sink.count_cmd(KcpCmd::Wins), 1, "rcv_nxt 推进且队列未满时必须发出 WINS");
+}

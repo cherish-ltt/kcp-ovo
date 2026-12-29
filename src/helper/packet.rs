@@ -1,9 +1,27 @@
 //! KCP数据包解析和编码工具
 
+use std::mem::MaybeUninit;
+
 use crate::{
     error::{IncompleteDataType, KcpError, KcpResult},
     helper::{IKCP_OVERHEAD, KcpCmd},
 };
+
+/// 单遍栈内联数据报解析槽位上限（MTU=1400 下最多 58 个 24 字节控制段，100% 命中零堆分配）。
+pub(crate) const INLINE_DATAGRAM_SEGMENTS: usize = 64;
+
+/// 预解析后的单段视图（包头 + 在原始数据报切片内的载荷起始偏移；载荷长度由 `header.len` 给出）。
+#[derive(Clone, Copy)]
+pub(crate) struct ParsedSegment {
+    pub(crate) header: KcpPacketHeader,
+    pub(crate) start: u32,
+}
+
+/// 单遍数据报解析结果：64 段以内直接交付栈内联数组；超 64 段回退到整包校验后的流式遍历。
+pub(crate) enum DatagramParse {
+    Inline(usize),
+    Overflow,
+}
 
 /// KCP数据包头（24字节，小端序，与原版 C KCP 线格式完全兼容）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,28 +77,95 @@ impl KcpPacketHeader {
         })
     }
 
+    /// 原地向缓冲区追加 24 字节小端序标准 KCP 包头。
     #[inline]
-    pub(crate) fn encode_array(&self) -> [u8; IKCP_OVERHEAD] {
-        let mut out = [0u8; IKCP_OVERHEAD];
-        out[0..4].copy_from_slice(&self.conv.to_le_bytes());
-        out[4] = self.cmd.into();
-        out[5] = self.frg;
-        out[6..8].copy_from_slice(&self.wnd.to_le_bytes());
-        out[8..12].copy_from_slice(&self.ts.to_le_bytes());
-        out[12..16].copy_from_slice(&self.sn.to_le_bytes());
-        out[16..20].copy_from_slice(&self.una.to_le_bytes());
-        out[20..24].copy_from_slice(&self.len.to_le_bytes());
-        out
+    pub(crate) fn encode_into(&self, buf: &mut Vec<u8>) {
+        buf.reserve(IKCP_OVERHEAD);
+        // SAFETY: `reserve(IKCP_OVERHEAD)` 已保证剩余容量不少于 24 字节。
+        unsafe { self.encode_into_reserved(buf) };
+    }
+
+    /// 假定 `buf` 已有至少 `IKCP_OVERHEAD` 字节剩余容量，原地写入 24 字节小端序标准 KCP 包头。
+    ///
+    /// # Safety
+    /// 调用方必须确保 `buf.capacity() - buf.len() >= IKCP_OVERHEAD`。
+    #[inline]
+    pub(crate) unsafe fn encode_into_reserved(&self, buf: &mut Vec<u8>) {
+        let len = buf.len();
+        // SAFETY: 调用方已保证 `[len..len + IKCP_OVERHEAD]` 在已分配容量内，写满 24 字节后再推进长度。
+        unsafe {
+            let dst = buf.as_mut_ptr().add(len);
+            let conv = self.conv.to_le_bytes();
+            let wnd = self.wnd.to_le_bytes();
+            let ts = self.ts.to_le_bytes();
+            let sn = self.sn.to_le_bytes();
+            let una = self.una.to_le_bytes();
+            let plen = self.len.to_le_bytes();
+            std::ptr::copy_nonoverlapping(conv.as_ptr(), dst, 4);
+            *dst.add(4) = self.cmd.into();
+            *dst.add(5) = self.frg;
+            std::ptr::copy_nonoverlapping(wnd.as_ptr(), dst.add(6), 2);
+            std::ptr::copy_nonoverlapping(ts.as_ptr(), dst.add(8), 4);
+            std::ptr::copy_nonoverlapping(sn.as_ptr(), dst.add(12), 4);
+            std::ptr::copy_nonoverlapping(una.as_ptr(), dst.add(16), 4);
+            std::ptr::copy_nonoverlapping(plen.as_ptr(), dst.add(20), 4);
+            buf.set_len(len + IKCP_OVERHEAD);
+        }
     }
 
     #[inline]
     pub fn to_bytes(&self) -> KcpResult<Vec<u8>> {
         let mut buf = Vec::with_capacity(IKCP_OVERHEAD + (self.len as usize));
-        buf.extend_from_slice(&self.encode_array());
+        self.encode_into(&mut buf);
         Ok(buf)
     }
 
-    /// 只读校验整个 UDP 数据报是否由 1 个或多个合法 KCP 段无缝拼接而成，并返回首段头部。
+    /// 单遍解析并原子校验多段合包（调用方已解析完首段并确认存在后续字节）。
+    ///
+    /// 64 段以内直接写入调用方栈槽位，避免二次头部解码；超过 64 段或数据报超 `u32::MAX` 时继续完成全包校验后返回 `Overflow`，
+    /// 保证任意子段畸形、载荷越界、尾部残留或跨段 `conv` 不一致时零状态修改地返回错误。
+    #[inline]
+    pub(crate) fn parse_coalesced_inline(
+        data: &[u8],
+        first: KcpPacketHeader,
+        first_end: usize,
+        out: &mut [MaybeUninit<ParsedSegment>; INLINE_DATAGRAM_SEGMENTS],
+    ) -> KcpResult<DatagramParse> {
+        let fits_u32 = data.len() <= u32::MAX as usize;
+        if fits_u32 {
+            out[0].write(ParsedSegment { header: first, start: IKCP_OVERHEAD as u32 });
+        }
+        let mut offset = first_end;
+        let mut count = 1usize;
+        loop {
+            let cur = Self::read_slice(&data[offset..])?;
+            if cur.conv != first.conv {
+                return Err(KcpError::IncompleteData(IncompleteDataType::PayloadErr));
+            }
+            let payload_start = offset + IKCP_OVERHEAD;
+            let declared = cur.len as usize;
+            let remaining = data.len() - payload_start;
+            if remaining < declared {
+                return Err(KcpError::IncompleteData(IncompleteDataType::Payload));
+            }
+            let payload_end = payload_start + declared;
+            if fits_u32 && count < INLINE_DATAGRAM_SEGMENTS {
+                out[count].write(ParsedSegment { header: cur, start: payload_start as u32 });
+            }
+            count += 1;
+            offset = payload_end;
+            if offset == data.len() {
+                return Ok(if fits_u32 && count <= INLINE_DATAGRAM_SEGMENTS {
+                    DatagramParse::Inline(count)
+                } else {
+                    DatagramParse::Overflow
+                });
+            }
+        }
+    }
+
+    /// 只读校验整个 UDP 数据报是否由 1 个或多个合法且同 `conv` 的 KCP 段无缝拼接而成，并返回首段头部。
+    #[cfg(any(feature = "stream", test))]
     #[inline]
     pub(crate) fn validate_datagram(mut data: &[u8]) -> KcpResult<Self> {
         let first = Self::read_slice(data)?;
@@ -96,6 +181,9 @@ impl KcpPacketHeader {
                 return Ok(first);
             }
             cur = Self::read_slice(data)?;
+            if cur.conv != first.conv {
+                return Err(KcpError::IncompleteData(IncompleteDataType::PayloadErr));
+            }
         }
     }
 }
@@ -274,5 +362,66 @@ mod tests {
         let mut bad_cmd = datagram;
         bad_cmd[IKCP_OVERHEAD + 4] = 99;
         assert!(KcpPacketHeader::validate_datagram(&bad_cmd).is_err());
+    }
+
+    #[test]
+    fn test_parse_coalesced_inline_and_overflow_atomic_rejection() {
+        use std::mem::MaybeUninit;
+
+        let make_ack = |conv: u32, sn: u32| {
+            PacketBuilder::new(conv)
+                .command(KcpCmd::Ack)
+                .window(64)
+                .timestamp(100)
+                .sequence(sn)
+                .unacknowledged(sn)
+                .build()
+                .to_bytes()
+                .unwrap()
+        };
+
+        // 64 段恰好走 Inline(64)
+        let mut exact_64 = Vec::new();
+        for sn in 0..INLINE_DATAGRAM_SEGMENTS as u32 {
+            exact_64.extend_from_slice(&make_ack(7, sn));
+        }
+        let first = KcpPacketHeader::read_slice(&exact_64).unwrap();
+        let mut slots = [MaybeUninit::<ParsedSegment>::uninit(); INLINE_DATAGRAM_SEGMENTS];
+        let parsed =
+            KcpPacketHeader::parse_coalesced_inline(&exact_64, first, IKCP_OVERHEAD, &mut slots)
+                .unwrap();
+        assert!(matches!(parsed, DatagramParse::Inline(INLINE_DATAGRAM_SEGMENTS)));
+
+        // 65 段合法合包走 Overflow
+        let mut valid_65 = exact_64.clone();
+        valid_65.extend_from_slice(&make_ack(7, 64));
+        let parsed =
+            KcpPacketHeader::parse_coalesced_inline(&valid_65, first, IKCP_OVERHEAD, &mut slots)
+                .unwrap();
+        assert!(matches!(parsed, DatagramParse::Overflow));
+
+        // 第 65 段跨 conv -> 原子拒绝
+        let mut cross_65 = exact_64.clone();
+        cross_65.extend_from_slice(&make_ack(8, 64));
+        assert!(
+            KcpPacketHeader::parse_coalesced_inline(&cross_65, first, IKCP_OVERHEAD, &mut slots)
+                .is_err()
+        );
+
+        // 第 65 段后多 1 字节垃圾 -> 原子拒绝
+        let mut trailing_65 = valid_65.clone();
+        trailing_65.push(0xFF);
+        assert!(
+            KcpPacketHeader::parse_coalesced_inline(&trailing_65, first, IKCP_OVERHEAD, &mut slots)
+                .is_err()
+        );
+
+        // 第 65 段截断 -> 原子拒绝
+        let mut trunc_65 = valid_65;
+        trunc_65.pop();
+        assert!(
+            KcpPacketHeader::parse_coalesced_inline(&trunc_65, first, IKCP_OVERHEAD, &mut slots)
+                .is_err()
+        );
     }
 }
