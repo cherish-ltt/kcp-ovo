@@ -396,3 +396,237 @@ async fn failed_output_does_not_inflate_srtt_on_later_success() {
     kcp.input(&ack).unwrap();
     assert_eq!(kcp.rx_srtt, 20, "首传失败后补发成功的 RTT 采样应为 20ms");
 }
+
+/// 单合包多条乱序 ACK 精确累加 fastack（批量路径与 writelog 逐段路径完全等价），
+/// 且合包内递进 una 逐段增长 cwnd
+#[tokio::test]
+async fn coalesced_out_of_order_acks_accumulate_fastack_and_writelog() {
+    use std::sync::{Arc, Mutex};
+
+    let mut plain = Sink::new(KcpConfig::fast_mode_with_wnd(64, 64));
+    let mut logged = Sink::new(KcpConfig::fast_mode_with_wnd(64, 64));
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let logs_ref = logs.clone();
+    {
+        let mut kcp = logged.kcp.borrow_mut();
+        kcp.logmask = !0;
+        kcp.set_log(move |msg, _| {
+            logs_ref.lock().unwrap().push(msg.to_string());
+        });
+    }
+
+    for s in [&mut plain, &mut logged] {
+        s.kcp.borrow_mut().input(&control_packet(1, KcpCmd::Wins, 64)).unwrap();
+        for i in 0..6u8 {
+            s.kcp.borrow_mut().send(&[i; 8]).unwrap();
+        }
+        s.update(100).await.unwrap();
+        assert_eq!(s.kcp.borrow().nsnd_buf, 6);
+    }
+
+    // 单合包内混排 3 条乱序 ACK: sn=3, sn=1, sn=4（una=0）
+    let mut coalesced = Vec::new();
+    for sn in [3u32, 1, 4] {
+        coalesced.extend_from_slice(&raw_packet(
+            RawHeader { conv: 1, cmd: KcpCmd::Ack as u8, wnd: 64, ts: 100, sn, una: 0, frg: 0 },
+            &[],
+        ));
+    }
+
+    plain.kcp.borrow_mut().input(&coalesced).unwrap();
+    logged.kcp.borrow_mut().input(&coalesced).unwrap();
+
+    let plain_fastacks: Vec<(u32, u32)> =
+        plain.kcp.borrow().snd_buf.iter().map(|s| (s.kcp_packet.header.sn, s.fastack)).collect();
+    let logged_fastacks: Vec<(u32, u32)> =
+        logged.kcp.borrow().snd_buf.iter().map(|s| (s.kcp_packet.header.sn, s.fastack)).collect();
+
+    assert_eq!(plain_fastacks, logged_fastacks, "批量与 writelog 路径的 fastack 累加必须完全一致");
+    // sn=0 未确认，被 1,3,4 跨过 3 次；sn=2 未确认，被 3,4 跨过 2 次；
+    // sn=1,3,4 已单包确认，跳过 fastack 累加；sn=5 未被跨过
+    assert_eq!(plain_fastacks, vec![(0, 3), (1, 0), (2, 2), (3, 0), (4, 0), (5, 0)]);
+    assert!(!logs.lock().unwrap().is_empty(), "writelog 回调必须被触发");
+
+    // 验证批量 fastack 严格封顶在 255（即使 delta=3 导致 254+3=257 也必须截断为 255）
+    let mut cap_sink = Sink::new(KcpConfig::fast_mode_with_wnd(64, 64));
+    cap_sink.kcp.borrow_mut().input(&control_packet(1, KcpCmd::Wins, 64)).unwrap();
+    for i in 0..5u8 {
+        cap_sink.kcp.borrow_mut().send(&[i; 8]).unwrap();
+    }
+    cap_sink.update(100).await.unwrap();
+    cap_sink.kcp.borrow_mut().snd_buf.front_mut().unwrap().fastack = 254;
+    let mut cap_acks = Vec::new();
+    for sn in [1u32, 2, 3] {
+        cap_acks.extend_from_slice(&raw_packet(
+            RawHeader { conv: 1, cmd: KcpCmd::Ack as u8, wnd: 64, ts: 100, sn, una: 0, frg: 0 },
+            &[],
+        ));
+    }
+    cap_sink.kcp.borrow_mut().input(&cap_acks).unwrap();
+    assert_eq!(
+        cap_sink.kcp.borrow().snd_buf.front().unwrap().fastack,
+        255,
+        "批量 fastack 累加必须严格封顶在 255"
+    );
+
+    // 验证 writelog 回调在 parse_una 推进之前触发（回调内观察到的 snd_una 为推进前的值）
+    let mut order_sink = Sink::new(KcpConfig::fast_mode_with_wnd(64, 64));
+    let observed_una = Arc::new(Mutex::new(Vec::<u32>::new()));
+    let obs_ref = observed_una.clone();
+    {
+        let mut kcp = order_sink.kcp.borrow_mut();
+        kcp.logmask = !0;
+        kcp.set_log(move |_msg, k| {
+            obs_ref.lock().unwrap().push(k.snd_una);
+        });
+    }
+    order_sink.kcp.borrow_mut().input(&control_packet(1, KcpCmd::Wins, 64)).unwrap();
+    order_sink.kcp.borrow_mut().send(b"a").unwrap();
+    order_sink.update(100).await.unwrap();
+    order_sink
+        .kcp
+        .borrow_mut()
+        .input(&raw_packet(
+            RawHeader { conv: 1, cmd: KcpCmd::Ack as u8, wnd: 64, ts: 100, sn: 0, una: 1, frg: 0 },
+            &[],
+        ))
+        .unwrap();
+    assert_eq!(*observed_una.lock().unwrap(), vec![0], "writelog 必须在 parse_una 推进之前触发");
+    assert_eq!(order_sink.kcp.borrow().snd_una, 1);
+
+    // 额外验证合包内递进 una 的 cwnd 逐段增长与逐包输入完全等价
+    let mut batch_cwnd = Sink::new(KcpConfig::normal_mode());
+    let mut step_cwnd = Sink::new(KcpConfig::normal_mode());
+    for s in [&mut batch_cwnd, &mut step_cwnd] {
+        s.kcp.borrow_mut().input(&control_packet(1, KcpCmd::Wins, 64)).unwrap();
+        for i in 0..4u8 {
+            s.kcp.borrow_mut().send(&[i; 8]).unwrap();
+        }
+        s.update(100).await.unwrap();
+    }
+    let mut prog_acks = Vec::new();
+    for sn in 0..4u32 {
+        let pkt = raw_packet(
+            RawHeader {
+                conv: 1,
+                cmd: KcpCmd::Ack as u8,
+                wnd: 64,
+                ts: 100,
+                sn,
+                una: sn + 1,
+                frg: 0,
+            },
+            &[],
+        );
+        step_cwnd.kcp.borrow_mut().input(&pkt).unwrap();
+        prog_acks.extend_from_slice(&pkt);
+    }
+    batch_cwnd.kcp.borrow_mut().input(&prog_acks).unwrap();
+    assert_eq!(
+        batch_cwnd.kcp.borrow().cwnd,
+        step_cwnd.kcp.borrow().cwnd,
+        "合包内多个递进 una 的 cwnd 增长必须与逐包输入完全一致"
+    );
+}
+
+/// 已单包确认的队头因反向 una 丢包触发兜底 RTO 重传时，不得触发 cwnd 砸回 1 或减半 ssthresh
+#[tokio::test]
+async fn head_acked_timeout_retransmit_does_not_halve_cwnd() {
+    let mut sink = Sink::new(KcpConfig {
+        nodelay: false,
+        interval: 20,
+        fastresend: 0,
+        nocwnd: false,
+        snd_wnd: 64,
+        rcv_wnd: 64,
+        ..KcpConfig::default()
+    });
+    sink.kcp.borrow_mut().input(&control_packet(1, KcpCmd::Wins, 64)).unwrap();
+    sink.kcp.borrow_mut().cwnd = 10;
+    sink.kcp.borrow_mut().ssthresh = 20;
+
+    for i in 0..4u8 {
+        sink.kcp.borrow_mut().send(&[i; 16]).unwrap();
+    }
+    sink.update(100).await.unwrap();
+    assert_eq!(sink.count_cmd(KcpCmd::Push), 4);
+
+    // 收到 sn=0..4 全部单包确认，但 una 仍为 0（模拟反向携带推进 una 的包丢失）
+    for sn in 0..4u32 {
+        let ack = raw_packet(
+            RawHeader { conv: 1, cmd: KcpCmd::Ack as u8, wnd: 64, ts: 100, sn, una: 0, frg: 0 },
+            &[],
+        );
+        sink.kcp.borrow_mut().input(&ack).unwrap();
+    }
+
+    let cwnd_before = sink.kcp.borrow().cwnd;
+    let ssthresh_before = sink.kcp.borrow().ssthresh;
+    let rto_deadline = sink.kcp.borrow().snd_buf.front().unwrap().resendts;
+
+    sink.clear();
+    sink.update(rto_deadline).await.unwrap();
+    assert_eq!(sink.count_cmd(KcpCmd::Push), 1, "已单包确认队头在 RTO 到期后仍应发兜底重传");
+    assert_eq!(
+        sink.kcp.borrow().cwnd,
+        cwnd_before,
+        "已单包确认队头的兜底 RTO 重传不得将 cwnd 砸回 1"
+    );
+    assert_eq!(
+        sink.kcp.borrow().ssthresh,
+        ssthresh_before,
+        "已单包确认队头的兜底 RTO 重传不得误砍 ssthresh"
+    );
+}
+
+/// 畸形、跨 conv 与超 64 段合包的单遍解析及回退路径原子拒绝测试
+#[tokio::test]
+async fn coalesced_malformed_cross_conv_and_over_64_segments_atomic() {
+    // 1. 65 段合法合包（超过 64 槽内联上限，走 Overflow -> input_validated 回退路径）全部生效
+    let sink = Sink::new(KcpConfig::fast_mode_with_wnd(128, 128));
+    let mut valid_65 = Vec::new();
+    for sn in 0..65u32 {
+        valid_65.extend_from_slice(&raw_packet(
+            RawHeader { conv: 1, cmd: KcpCmd::Push as u8, wnd: 128, ts: 10, sn, una: 0, frg: 0 },
+            b"x",
+        ));
+    }
+    sink.kcp.borrow_mut().input(&valid_65).unwrap();
+    assert_eq!(sink.kcp.borrow().rcv_nxt, 65, "65 段合法合包走回退路径必须全部生效");
+
+    // 2. 65 段合包中第 65 段跨 conv：整包原子拒绝，前 64 段零污染
+    let sink_cross = Sink::new(KcpConfig::fast_mode_with_wnd(128, 128));
+    let mut bad_65_conv = Vec::new();
+    for sn in 0..64u32 {
+        bad_65_conv.extend_from_slice(&raw_packet(
+            RawHeader { conv: 1, cmd: KcpCmd::Push as u8, wnd: 128, ts: 10, sn, una: 0, frg: 0 },
+            b"x",
+        ));
+    }
+    bad_65_conv.extend_from_slice(&raw_packet(
+        RawHeader { conv: 2, cmd: KcpCmd::Push as u8, wnd: 128, ts: 10, sn: 64, una: 0, frg: 0 },
+        b"x",
+    ));
+    assert!(sink_cross.kcp.borrow_mut().input(&bad_65_conv).is_err());
+    assert_eq!(sink_cross.kcp.borrow().rcv_nxt, 0, "超 64 段跨 conv 合包必须原子拒绝");
+    assert!(!sink_cross.kcp.borrow().peer_seen);
+
+    // 3. 3 段合包中第 3 段截断载荷 / 尾部垃圾字节：整包原子拒绝，前 2 段零污染
+    let sink_trunc = Sink::new(KcpConfig::fast_mode_with_wnd(64, 64));
+    let mut bad_3 = Vec::new();
+    for sn in 0..3u32 {
+        bad_3.extend_from_slice(&raw_packet(
+            RawHeader { conv: 1, cmd: KcpCmd::Push as u8, wnd: 64, ts: 10, sn, una: 0, frg: 0 },
+            b"abcd",
+        ));
+    }
+    let mut truncated = bad_3.clone();
+    truncated.pop();
+    assert!(sink_trunc.kcp.borrow_mut().input(&truncated).is_err());
+    assert_eq!(sink_trunc.kcp.borrow().rcv_nxt, 0, "尾部截断合包必须原子拒绝");
+
+    let mut trailing = bad_3;
+    trailing.push(0xAA);
+    assert!(sink_trunc.kcp.borrow_mut().input(&trailing).is_err());
+    assert_eq!(sink_trunc.kcp.borrow().rcv_nxt, 0, "尾部带垃圾字节合包必须原子拒绝");
+}

@@ -1,11 +1,13 @@
 //! KCP控制块核心实现（对应 IKCPCB），支持消息边界模式与流模式。
 
+use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use crate::KcpCmd;
 use crate::config::KcpConfig;
 use crate::error::{IncompleteDataType, KcpError, KcpResult};
+use crate::helper::packet::{DatagramParse, INLINE_DATAGRAM_SEGMENTS, ParsedSegment};
 use crate::helper::{
     IKCP_ASK_SEND, IKCP_ASK_TELL, IKCP_DEADLINK, IKCP_OVERHEAD, IKCP_PROBE_INIT, IKCP_PROBE_LIMIT,
     IKCP_RTO_DEF, IKCP_RTO_MAX, IKCP_RTO_MIN, IKCP_RTO_NDL, IKCP_THRESH_INIT, IKCP_THRESH_INIT_WND,
@@ -371,11 +373,46 @@ impl<S: DirectSender> FrameOutput for S {
 }
 
 const INLINE_DATA_COMMITS: usize = 16;
+const FASTACK_BATCH_CAP: usize = 64;
+
+/// 栈上批量超前乱序 ACK 收集器：把合包内连续新增的乱序单包确认合并为单遍 $O(W+B)$ 扫描。
+struct FastAckBatch {
+    sns: [u32; FASTACK_BATCH_CAP],
+    len: usize,
+}
+
+impl FastAckBatch {
+    #[inline]
+    fn new() -> Self {
+        Self { sns: [0; FASTACK_BATCH_CAP], len: 0 }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn is_full(&self) -> bool {
+        self.len == FASTACK_BATCH_CAP
+    }
+
+    #[inline]
+    fn push(&mut self, sn: u32) {
+        self.sns[self.len] = sn;
+        self.len += 1;
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+}
 
 #[derive(Clone, Copy)]
 enum TransmitKind {
     Initial,
-    Timeout,
+    Timeout { head_acked: bool },
     Fast,
 }
 
@@ -460,20 +497,39 @@ impl<'a> FlushBatch<'a> {
     }
 
     #[inline]
-    fn push_control(&mut self, header: [u8; IKCP_OVERHEAD], remaining_bytes_hint: usize) {
-        if self.buf.capacity() == 0 {
-            self.buf.reserve(remaining_bytes_hint.min(self.mtu).max(IKCP_OVERHEAD));
+    fn push_control(&mut self, header: KcpPacketHeader, remaining_bytes_hint: usize) {
+        if self.buf.is_empty() {
+            let need = remaining_bytes_hint.min(self.mtu).max(IKCP_OVERHEAD);
+            if self.buf.capacity() < need {
+                self.buf.reserve(need);
+            }
+        } else {
+            self.buf.reserve(IKCP_OVERHEAD);
         }
-        self.buf.extend_from_slice(&header);
+        // SAFETY: 上方已确保 `self.buf` 剩余容量不少于 `IKCP_OVERHEAD`。
+        unsafe { header.encode_into_reserved(self.buf) };
         self.xmit_count = self.xmit_count.wrapping_add(1);
     }
 
     #[inline]
-    fn push_data(&mut self, header: [u8; IKCP_OVERHEAD], payload: &[u8], commit: DataCommit) {
-        if self.buf.capacity() == 0 {
-            self.buf.reserve(IKCP_OVERHEAD + payload.len());
+    fn push_data(
+        &mut self,
+        header: KcpPacketHeader,
+        payload: &[u8],
+        commit: DataCommit,
+        remaining_bytes_hint: usize,
+    ) {
+        let seg_len = IKCP_OVERHEAD + payload.len();
+        if self.buf.is_empty() {
+            let need = remaining_bytes_hint.min(self.mtu).max(seg_len);
+            if self.buf.capacity() < need {
+                self.buf.reserve(need);
+            }
+        } else {
+            self.buf.reserve(seg_len);
         }
-        self.buf.extend_from_slice(&header);
+        // SAFETY: 上方已确保 `self.buf` 剩余容量不少于 `IKCP_OVERHEAD + payload.len()`。
+        unsafe { header.encode_into_reserved(self.buf) };
         self.buf.extend_from_slice(payload);
         self.data_commits.push(commit);
         self.xmit_count = self.xmit_count.wrapping_add(1);
@@ -661,6 +717,42 @@ impl Kcp {
         sn != self.snd_una && self.acknowledged.contains(sn)
     }
 
+    /// 检查是否存在处于提前快速重传窗口（`xmit <= 2`）且已达 `fastresend` 阈值的段。
+    #[inline]
+    fn has_early_fast_retransmit_pending(&self) -> bool {
+        if self.fastresend <= 0 || self.snd_buf.is_empty() {
+            return false;
+        }
+        if !self.snd_buf.dirty && self.max_fastack < self.fastresend as u32 {
+            return false;
+        }
+        self.snd_buf.iter().any(|s| {
+            s.xmit > 0
+                && s.xmit <= 2
+                && !self.is_non_head_acked(s.kcp_packet.header.sn)
+                && self.can_fast_retransmit(s)
+        })
+    }
+
+    /// 检查 `current` 时刻是否存在需要提前打破 `ts_flush` 立即触发快速重传的段。
+    ///
+    /// - 第 1 次快速重传（`xmit == 1`）：立即触发；
+    /// - 第 2 次快速重传（`xmit == 2`）：至少跨越 1ms（`seg.ts != current as u32`）后触发，
+    ///   避免同毫秒连续乱序 ACK 烧掉两次 `xmit`；
+    /// - 第 3 次及以后（`xmit >= 3`）：回归常规 `ts_flush` 周期，避免单轮突发 ACK 误判死链。
+    #[inline]
+    fn has_fast_retransmit_due_at(&self, current: u64) -> bool {
+        if !self.has_early_fast_retransmit_pending() {
+            return false;
+        }
+        let now32 = current as u32;
+        self.snd_buf.iter().any(|s| {
+            !self.is_non_head_acked(s.kcp_packet.header.sn)
+                && self.can_fast_retransmit(s)
+                && (s.xmit == 1 || (s.xmit == 2 && s.kcp_packet.header.ts != now32))
+        })
+    }
+
     #[inline]
     fn send_limit(&self) -> usize {
         let wnd = if self.peer_seen { self.snd_wnd.min(self.rmt_wnd) as usize } else { 1 };
@@ -682,7 +774,7 @@ impl Kcp {
             || (self.probe & IKCP_ASK_SEND) != 0
             || self.has_unsent
             || (!self.snd_queue.is_empty() && self.send_limit() > self.nsnd_buf)
-            || (self.fastresend > 0 && self.max_fastack >= self.fastresend as u32)
+            || self.has_fast_retransmit_due_at(self.current)
     }
 
     #[cfg(feature = "stream")]
@@ -699,8 +791,16 @@ impl Kcp {
     pub(crate) fn next_wakeup_ms(&self, current: u64) -> Option<u64> {
         let mut earliest: Option<u64> = None;
 
-        if self.has_immediate_output() {
+        if self.ack_head < self.acklist.len()
+            || (self.probe & IKCP_ASK_SEND) != 0
+            || self.has_unsent
+            || (!self.snd_queue.is_empty() && self.send_limit() > self.nsnd_buf)
+            || self.has_fast_retransmit_due_at(current)
+        {
             return Some(current);
+        }
+        if self.has_early_fast_retransmit_pending() {
+            earliest = min_ts(earliest, current.wrapping_add(1));
         }
 
         if !self.snd_buf.is_empty() {
@@ -810,26 +910,35 @@ impl Kcp {
         scratch: &mut Vec<u8>,
         sender: &mut S,
     ) -> KcpResult<bool> {
-        if force {
+        let allow_regular_fast = if force {
             self.current = current;
             if !self.updated {
                 self.updated = true;
                 self.ts_flush = current.wrapping_add(self.interval);
+                true
+            } else if timediff_u64(current, self.ts_flush) >= 0 {
+                self.ts_flush = current.wrapping_add(self.interval);
+                true
+            } else {
+                false
             }
-        } else if !self.should_flush_on_update(current) {
+        } else if let Some(flush_due) = self.should_flush_on_update(current) {
+            flush_due
+        } else {
             if self.idle_stage < 2 && self.queues_all_empty() {
                 self.check_idle_shrink(current);
             }
             return Ok(false);
-        }
-        self.flush_with(sender, Some(scratch)).await?;
+        };
+        self.flush_with(sender, Some(scratch), allow_regular_fast).await?;
         Ok(true)
     }
 
     #[inline]
-    fn move_rcv_buf_and_probe(&mut self) {
+    fn move_rcv_buf_and_probe(&mut self, recover: bool) {
+        let old_nxt = self.rcv_nxt;
         self.move_rcv_buf_to_queue();
-        if self.nrcv_que < self.rcv_wnd as usize {
+        if (recover || self.rcv_nxt != old_nxt) && self.nrcv_que < self.rcv_wnd as usize {
             self.probe |= IKCP_ASK_TELL;
         }
     }
@@ -964,6 +1073,7 @@ impl Kcp {
     /// 读取下一条完整消息（流模式下合并所有可用分片）
     pub fn recv(&mut self) -> KcpResult<Vec<u8>> {
         let mss = self.mss as usize;
+        let recover = self.nrcv_que >= self.rcv_wnd as usize;
         let peeksize = match self.peeksize() {
             Err(KcpError::IncompleteData(IncompleteDataType::PayloadErr)) => {
                 let mut expected = self.rcv_queue.front().unwrap().kcp_packet.header.frg;
@@ -980,7 +1090,7 @@ impl Kcp {
                     }
                     expected = expected.saturating_sub(1);
                 }
-                self.move_rcv_buf_and_probe();
+                self.move_rcv_buf_and_probe(recover);
                 self.mark_active();
                 return Err(KcpError::IncompleteData(IncompleteDataType::PayloadErr));
             },
@@ -1004,7 +1114,7 @@ impl Kcp {
             }
             buf
         };
-        self.move_rcv_buf_and_probe();
+        self.move_rcv_buf_and_probe(recover);
         self.mark_active();
         if !self.stream_mode && data.len() != peeksize {
             return Err(KcpError::IncompleteData(IncompleteDataType::PayloadErr));
@@ -1014,24 +1124,144 @@ impl Kcp {
 
     /// 解析并处理底层数据包（支持多段合包，任意子段畸形或尾部残留字节时整包原子拒绝）
     pub fn input(&mut self, data: &[u8]) -> KcpResult<()> {
-        KcpPacketHeader::validate_datagram(data)?;
-        self.input_validated(data);
+        let first = KcpPacketHeader::read_slice(data)?;
+        let declared = first.len as usize;
+        let first_end = IKCP_OVERHEAD + declared;
+        if data.len() < first_end {
+            return Err(KcpError::IncompleteData(IncompleteDataType::Payload));
+        }
+        if first_end == data.len() {
+            self.input_single_segment(first, &data[IKCP_OVERHEAD..first_end]);
+            return Ok(());
+        }
+        self.input_coalesced(data, first, first_end)
+    }
+
+    #[inline(never)]
+    fn input_coalesced(
+        &mut self,
+        data: &[u8],
+        first: KcpPacketHeader,
+        first_end: usize,
+    ) -> KcpResult<()> {
+        let mut parsed =
+            [const { MaybeUninit::<ParsedSegment>::uninit() }; INLINE_DATAGRAM_SEGMENTS];
+        match KcpPacketHeader::parse_coalesced_inline(data, first, first_end, &mut parsed)? {
+            DatagramParse::Inline(count) => {
+                let mut fastack_batch = FastAckBatch::new();
+                for slot in &parsed[..count] {
+                    // SAFETY: `parse_coalesced_inline` 已初始化前 `count` 个槽位，且偏移经过严格界内校验。
+                    let seg = unsafe { slot.assume_init() };
+                    let start = seg.start as usize;
+                    let end = start + seg.header.len as usize;
+                    self.input_segment(seg.header, &data[start..end], Some(&mut fastack_batch));
+                }
+                self.flush_fastack_batch(&mut fastack_batch);
+            },
+            DatagramParse::Overflow => self.input_validated(data),
+        }
         Ok(())
+    }
+
+    #[inline]
+    fn input_single_segment(&mut self, header: KcpPacketHeader, buf: &[u8]) {
+        self.input_segment(header, buf, None);
     }
 
     /// 处理已通过 `KcpPacketHeader::validate_datagram` 校验的数据报。
     pub(crate) fn input_validated(&mut self, mut data: &[u8]) {
+        let mut fastack_batch = FastAckBatch::new();
         while !data.is_empty() {
             let header = KcpPacketHeader::read_slice(data)
                 .expect("validated datagram must contain valid headers");
             let declared = header.len as usize;
             let buf = &data[IKCP_OVERHEAD..IKCP_OVERHEAD + declared];
             data = &data[IKCP_OVERHEAD + declared..];
-            self.input_segment(header, buf);
+            self.input_segment(header, buf, Some(&mut fastack_batch));
+        }
+        self.flush_fastack_batch(&mut fastack_batch);
+    }
+
+    #[inline]
+    fn apply_una_and_cwnd(&mut self, una: u32) {
+        self.parse_una(una);
+        if self.cwnd < self.rmt_wnd {
+            let inc = if (self.cwnd as u32) < self.ssthresh {
+                self.mss as u64
+            } else {
+                (self.mss as u64 / u64::from(self.cwnd.max(1))).max(1)
+            };
+            let incr = u64::from(self.incr) + inc;
+            if incr >= u64::from(self.mss) {
+                self.cwnd = self.cwnd.saturating_add(1).min(self.rmt_wnd);
+                self.incr = (incr - u64::from(self.mss)) as u32;
+            } else {
+                self.incr = incr as u32;
+            }
         }
     }
 
-    fn input_segment(&mut self, header: KcpPacketHeader, buf: &[u8]) {
+    fn flush_fastack_batch(&mut self, batch: &mut FastAckBatch) {
+        if batch.is_empty() {
+            return;
+        }
+        if self.snd_buf.is_empty() {
+            batch.clear();
+            return;
+        }
+        let n = batch.len;
+        if n == 1 {
+            let sn = batch.sns[0];
+            batch.clear();
+            let idx = self.find_snd_buf(sn);
+            if idx.is_none_or(|i| i > 0) {
+                self.parse_fastack_until(sn, idx);
+            }
+            return;
+        }
+        let sns = &mut batch.sns[..n];
+        // 按 32 位回绕序升序插入排序（短数组 n <= 64 且通常近乎有序，避免分配与开销）。
+        for i in 1..n {
+            let key = sns[i];
+            let mut j = i;
+            while j > 0 && timediff_u32(sns[j - 1], key) > 0 {
+                sns[j] = sns[j - 1];
+                j -= 1;
+            }
+            sns[j] = key;
+        }
+        let max_sn = sns[n - 1];
+        let mut ack_pos = 0usize;
+        for seg in self.snd_buf.inner.iter_mut() {
+            let seg_sn = seg.kcp_packet.header.sn;
+            if timediff_u32(max_sn, seg_sn) <= 0 {
+                break;
+            }
+            while ack_pos < n && timediff_u32(sns[ack_pos], seg_sn) <= 0 {
+                ack_pos += 1;
+            }
+            let delta = (n - ack_pos) as u32;
+            if delta == 0 {
+                break;
+            }
+            if self.acknowledged.contains(seg_sn) {
+                seg.fastack = 0;
+            } else if seg.xmit > 0 && seg.fastack < 255 {
+                seg.fastack = seg.fastack.saturating_add(delta).min(255);
+                if self.fastlimit <= 0 || seg.xmit <= self.fastlimit as u32 {
+                    self.max_fastack = self.max_fastack.max(seg.fastack);
+                }
+            }
+        }
+        batch.clear();
+    }
+
+    fn input_segment(
+        &mut self,
+        header: KcpPacketHeader,
+        buf: &[u8],
+        mut fastack_batch: Option<&mut FastAckBatch>,
+    ) {
         if !self.conv_set {
             self.conv = header.conv;
             self.conv_set = true;
@@ -1045,10 +1275,11 @@ impl Kcp {
             && timediff_u32(self.snd_nxt, header.una) >= 0;
         match header.cmd {
             KcpCmd::Ack => {
-                if !self.acknowledged.contains(header.sn) {
-                    let idx = self.find_snd_buf(header.sn);
-                    if self.parse_ack_at(idx) {
-                        if !(una_valid && timediff_u32(header.una, header.sn) > 0) {
+                if self.writelog.is_some() {
+                    if !self.acknowledged.contains(header.sn) {
+                        let idx = self.find_snd_buf(header.sn);
+                        let sent = self.parse_ack_at(idx);
+                        if sent && timediff_u32(header.sn, self.snd_una) >= 0 {
                             self.acknowledged.insert(header.sn);
                             if let Some(i) = idx
                                 && let Some(seg) = self.snd_buf.inner.get_mut(i)
@@ -1058,17 +1289,54 @@ impl Kcp {
                                     self.resend_exact = false;
                                 }
                             }
+                            if idx.is_none_or(|i| i > 0) {
+                                self.parse_fastack_until(header.sn, idx);
+                            }
+                        }
+                    }
+                    if let Some(ref writelog) = self.writelog {
+                        writelog(&format!("input ack: sn={}", header.sn), self);
+                    }
+                    if una_valid {
+                        self.apply_una_and_cwnd(header.una);
+                    }
+                } else {
+                    let mut sent = false;
+                    if !self.acknowledged.contains(header.sn) {
+                        let idx = self.find_snd_buf(header.sn);
+                        sent = self.parse_ack_at(idx);
+                    }
+                    if una_valid {
+                        self.apply_una_and_cwnd(header.una);
+                    }
+                    if sent && timediff_u32(header.sn, self.snd_una) >= 0 {
+                        self.acknowledged.insert(header.sn);
+                        let idx = self.find_snd_buf(header.sn);
+                        if let Some(i) = idx
+                            && let Some(seg) = self.snd_buf.inner.get_mut(i)
+                        {
+                            seg.fastack = 0;
+                            if self.min_resendts_lb == Some(seg.resendts) {
+                                self.resend_exact = false;
+                            }
                         }
                         if idx.is_none_or(|i| i > 0) {
-                            self.parse_fastack_until(header.sn, idx);
+                            if let Some(batch) = fastack_batch.as_deref_mut() {
+                                batch.push(header.sn);
+                                if batch.is_full() {
+                                    self.flush_fastack_batch(batch);
+                                }
+                            } else {
+                                self.parse_fastack_until(header.sn, idx);
+                            }
                         }
                     }
                 }
-                if let Some(ref writelog) = self.writelog {
-                    writelog(&format!("input ack: sn={}", header.sn), self);
-                }
             },
             KcpCmd::Push => {
+                if let Some(batch) = fastack_batch.as_deref_mut() {
+                    self.flush_fastack_batch(batch);
+                }
                 if timediff_u32(header.sn, self.rcv_nxt.wrapping_add(self.rcv_wnd as u32)) < 0 {
                     self.acklist.push((header.sn, header.ts));
                     self.mark_active();
@@ -1093,28 +1361,27 @@ impl Kcp {
                         self.move_rcv_buf_to_queue();
                     }
                 }
-            },
-            KcpCmd::Wask => self.probe |= IKCP_ASK_TELL,
-            KcpCmd::Wins => {},
-        }
-
-        // 确认只由合法范围 [snd_una, snd_nxt] 内的 una 驱动，防止伪造 una 越界清空在途段。
-        if una_valid {
-            self.parse_una(header.una);
-            if self.cwnd < self.rmt_wnd {
-                let inc = if (self.cwnd as u32) < self.ssthresh {
-                    self.mss as u64
-                } else {
-                    (self.mss as u64 / u64::from(self.cwnd.max(1))).max(1)
-                };
-                let incr = u64::from(self.incr) + inc;
-                if incr >= u64::from(self.mss) {
-                    self.cwnd = self.cwnd.saturating_add(1).min(self.rmt_wnd);
-                    self.incr = (incr - u64::from(self.mss)) as u32;
-                } else {
-                    self.incr = incr as u32;
+                if una_valid {
+                    self.apply_una_and_cwnd(header.una);
                 }
-            }
+            },
+            KcpCmd::Wask => {
+                if let Some(batch) = fastack_batch.as_deref_mut() {
+                    self.flush_fastack_batch(batch);
+                }
+                self.probe |= IKCP_ASK_TELL;
+                if una_valid {
+                    self.apply_una_and_cwnd(header.una);
+                }
+            },
+            KcpCmd::Wins => {
+                if let Some(batch) = fastack_batch {
+                    self.flush_fastack_batch(batch);
+                }
+                if una_valid {
+                    self.apply_una_and_cwnd(header.una);
+                }
+            },
         }
         if timediff_u32(self.current as u32, header.ts) >= 10000
             || timediff_u32(header.ts, self.ts_recent) >= 10000
@@ -1126,15 +1393,25 @@ impl Kcp {
     #[inline]
     fn find_snd_buf(&self, sn: u32) -> Option<usize> {
         let front = self.snd_buf.front()?;
-        let idx = sn.wrapping_sub(front.kcp_packet.header.sn) as usize;
-        if self.snd_buf.inner.get(idx).is_some_and(|s| s.kcp_packet.header.sn == sn) {
-            return Some(idx);
+        let diff = timediff_u32(sn, front.kcp_packet.header.sn);
+        if diff >= 0 {
+            let idx = diff as usize;
+            if let Some(s) = self.snd_buf.inner.get(idx) {
+                if s.kcp_packet.header.sn == sn {
+                    return Some(idx);
+                }
+            } else if !self.snd_buf.dirty {
+                return None;
+            }
+        } else if !self.snd_buf.dirty {
+            return None;
         }
         self.snd_buf.iter().position(|s| s.kcp_packet.header.sn == sn)
     }
 
     fn parse_una(&mut self, una: u32) {
         let mut popped = 0usize;
+        let mut popped_max_fastack = false;
         let mss = self.mss as usize;
         while let Some(seg) = self.snd_buf.front() {
             if timediff_u32(una, seg.kcp_packet.header.sn) <= 0 {
@@ -1142,6 +1419,9 @@ impl Kcp {
             }
             let sn = seg.kcp_packet.header.sn;
             let resendts = seg.resendts;
+            if self.max_fastack > 0 && seg.fastack >= self.max_fastack {
+                popped_max_fastack = true;
+            }
             self.acknowledged.remove(sn);
             let removed = self.snd_buf.inner.pop_front().unwrap();
             self.buf_pool.recycle(removed.kcp_packet.data, mss);
@@ -1159,6 +1439,18 @@ impl Kcp {
             self.first_unsent = 0;
             self.max_xmit = 0;
             self.max_fastack = 0;
+        } else if popped_max_fastack {
+            self.max_fastack = self
+                .snd_buf
+                .iter()
+                .filter(|s| {
+                    s.xmit > 0
+                        && !self.is_non_head_acked(s.kcp_packet.header.sn)
+                        && (self.fastlimit <= 0 || s.xmit <= self.fastlimit as u32)
+                })
+                .map(|s| s.fastack)
+                .max()
+                .unwrap_or(0);
         }
         if timediff_u32(una, self.snd_una) > 0 {
             self.snd_una = una;
@@ -1291,7 +1583,7 @@ impl Kcp {
     }
 
     #[inline]
-    fn control_header(&self, cmd: KcpCmd, sn: u32, ts: u32) -> [u8; IKCP_OVERHEAD] {
+    fn control_header(&self, cmd: KcpCmd, sn: u32, ts: u32) -> KcpPacketHeader {
         KcpPacketHeader::new(
             self.conv,
             cmd,
@@ -1302,7 +1594,6 @@ impl Kcp {
             self.rcv_nxt,
             0,
         )
-        .encode_array()
     }
 
     #[inline]
@@ -1351,9 +1642,12 @@ impl Kcp {
                 seg.fastack
             };
             match c.kind {
-                TransmitKind::Initial => {},
-                TransmitKind::Timeout => {
-                    if !*lost {
+                TransmitKind::Initial => {
+                    self.first_unsent = self.first_unsent.max(idx + 1);
+                },
+                TransmitKind::Timeout { head_acked } => {
+                    // 已单包确认队头因反向 una 丢包触发兜底重传时，不应误判为网络拥塞丢包并砸回 cwnd。
+                    if !head_acked && !*lost {
                         *lost = true;
                         self.ssthresh = (self.cwnd as u32 / 2).max(IKCP_THRESH_MIN);
                         self.cwnd = 1;
@@ -1377,7 +1671,6 @@ impl Kcp {
             if self.fastlimit <= 0 || c.xmit <= self.fastlimit as u32 {
                 self.max_fastack = self.max_fastack.max(fastack_after);
             }
-            self.first_unsent = idx + 1;
         });
         batch.buf.clear();
         batch.xmit_count = 0;
@@ -1386,7 +1679,7 @@ impl Kcp {
 
     #[cfg(test)]
     async fn flush(&mut self) -> KcpResult<()> {
-        self.flush_with(&mut CallbackSink, None).await
+        self.flush_with(&mut CallbackSink, None, true).await
     }
 
     #[inline(never)]
@@ -1394,6 +1687,7 @@ impl Kcp {
         &mut self,
         sink: &mut S,
         scratch: Option<&mut Vec<u8>>,
+        allow_regular_fast: bool,
     ) -> KcpResult<()> {
         let mut can_send = self.send_limit().saturating_sub(self.nsnd_buf);
         if can_send > 0 && !self.snd_queue.is_empty() && !self.has_unsent {
@@ -1436,7 +1730,7 @@ impl Kcp {
         let buf = scratch.unwrap_or(&mut local_buf);
         buf.clear();
         let mut batch = FlushBatch::new(buf, self.mtu as usize);
-        let result = self.flush_segments_batched(sink, &mut batch).await;
+        let result = self.flush_segments_batched(sink, &mut batch, allow_regular_fast).await;
         batch.buf.clear();
         result
     }
@@ -1535,6 +1829,7 @@ impl Kcp {
         &mut self,
         sink: &mut S,
         batch: &mut FlushBatch<'_>,
+        allow_regular_fast: bool,
     ) -> KcpResult<()> {
         let mut lost = false;
         let mut change = false;
@@ -1571,13 +1866,17 @@ impl Kcp {
         }
 
         let current = self.current;
+        let now32 = current as u32;
         if (self.snd_buf.dirty || self.max_xmit >= self.dead_link)
             && self.snd_buf.iter().any(|seg| {
                 !self.is_non_head_acked(seg.kcp_packet.header.sn)
                     && seg.xmit > 0
                     && seg.xmit >= self.dead_link
-                    && (timediff_u32(current as u32, seg.resendts as u32) >= 0
-                        || self.can_fast_retransmit(seg))
+                    && (timediff_u32(now32, seg.resendts as u32) >= 0
+                        || (self.can_fast_retransmit(seg)
+                            && (seg.xmit == 1
+                                || (seg.xmit == 2 && seg.kcp_packet.header.ts != now32)
+                                || allow_regular_fast)))
             })
         {
             self.emit_batch(sink, batch, &mut lost, &mut change).await?;
@@ -1615,15 +1914,25 @@ impl Kcp {
                         seg.rto,
                         TransmitKind::Initial,
                     )
-                } else if timediff_u32(current as u32, seg.resendts as u32) >= 0 {
+                } else if timediff_u32(now32, seg.resendts as u32) >= 0 {
                     let new_rto = if self.nodelay {
                         seg.rto.saturating_add(seg.rto / 2)
                     } else {
                         seg.rto.saturating_add(seg.rto.max(self.rx_rto))
                     }
                     .min(IKCP_RTO_MAX);
-                    (seg.xmit + 1, current.wrapping_add(new_rto), new_rto, TransmitKind::Timeout)
-                } else if self.can_fast_retransmit(seg) {
+                    let head_acked = self.acknowledged.contains(seg.kcp_packet.header.sn);
+                    (
+                        seg.xmit + 1,
+                        current.wrapping_add(new_rto),
+                        new_rto,
+                        TransmitKind::Timeout { head_acked },
+                    )
+                } else if self.can_fast_retransmit(seg)
+                    && (seg.xmit == 1
+                        || (seg.xmit == 2 && seg.kcp_packet.header.ts != now32)
+                        || allow_regular_fast)
+                {
                     (seg.xmit + 1, current.wrapping_add(seg.rto), seg.rto, TransmitKind::Fast)
                 } else {
                     self.min_resendts_lb = min_ts(self.min_resendts_lb, seg.resendts);
@@ -1640,23 +1949,24 @@ impl Kcp {
                 header.ts = current as u32;
                 header.una = self.rcv_nxt;
                 header.len = seg.kcp_packet.data.len() as u32;
-                (
-                    header.encode_array(),
-                    IKCP_OVERHEAD + seg.kcp_packet.data.len(),
-                    xmit,
-                    resendts,
-                    rto,
-                    kind,
-                )
+                (header, IKCP_OVERHEAD + seg.kcp_packet.data.len(), xmit, resendts, rto, kind)
             };
             if batch.needs_flush(seg_len) {
                 self.emit_batch(sink, batch, &mut lost, &mut change).await?;
             }
+            let remaining_hint = if idx + 1 < len {
+                let next_len =
+                    IKCP_OVERHEAD + self.snd_buf.inner.get(idx + 1).unwrap().kcp_packet.data.len();
+                if seg_len + next_len <= batch.mtu { batch.mtu } else { seg_len }
+            } else {
+                seg_len
+            };
             let payload = &self.snd_buf.inner.get(idx).unwrap().kcp_packet.data;
             batch.push_data(
                 header,
                 payload,
                 DataCommit { resendts, idx: idx as u32, xmit, rto: rto as u32, kind },
+                remaining_hint,
             );
         }
 
@@ -1672,7 +1982,7 @@ impl Kcp {
     }
 
     #[inline]
-    fn should_flush_on_update(&mut self, current: u64) -> bool {
+    fn should_flush_on_update(&mut self, current: u64) -> Option<bool> {
         self.current = current;
         if !self.updated {
             self.updated = true;
@@ -1694,8 +2004,9 @@ impl Kcp {
                             && timediff_u64(current, s.resendts) >= 0)
                 })
             };
-        if !flush_due && !probe_due && !buf_due {
-            return false;
+        let fast_due = self.has_fast_retransmit_due_at(current);
+        if !flush_due && !probe_due && !buf_due && !fast_due {
+            return None;
         }
         if flush_due {
             self.ts_flush = current.wrapping_add(self.interval);
@@ -1704,10 +2015,10 @@ impl Kcp {
             } else {
                 self.probe_wait == 0 && self.ts_probe == 0
             };
-            let fast_due = self.fastresend > 0 && self.max_fastack >= self.fastresend as u32;
             if !probe_due
                 && !buf_due
                 && !fast_due
+                && !(self.fastresend > 0 && self.max_fastack >= self.fastresend as u32)
                 && !self.snd_buf.dirty
                 && self.snd_queue.is_empty()
                 && self.ack_head >= self.acklist.len()
@@ -1717,22 +2028,22 @@ impl Kcp {
                 if self.idle_stage < 2 {
                     self.check_idle_shrink(current);
                 }
-                return false;
+                return None;
             }
         }
         if (probe_due || (self.rmt_wnd == 0 && self.probe_wait == 0)) && self.idle_stage < 2 {
             self.check_idle_shrink(current);
         }
-        true
+        Some(flush_due)
     }
 
     /// 更新 KCP 状态：调整时钟并按需触发 flush
     #[inline]
     pub fn update(&mut self, current: u64) -> impl Future<Output = KcpResult<()>> + Send + '_ {
-        let needs_flush = self.should_flush_on_update(current);
+        let flush_mode = self.should_flush_on_update(current);
         async move {
-            if needs_flush {
-                self.flush_with(&mut CallbackSink, None).await?;
+            if let Some(allow_regular_fast) = flush_mode {
+                self.flush_with(&mut CallbackSink, None, allow_regular_fast).await?;
             }
             Ok(())
         }
@@ -1740,7 +2051,16 @@ impl Kcp {
 
     /// 计算下次需要调用 `update` 的时间戳
     pub fn check(&self, current: u64) -> u64 {
+        if self.has_fast_retransmit_due_at(current) {
+            return current;
+        }
         let mut ts_flush = self.ts_flush;
+        if self.has_early_fast_retransmit_pending() {
+            let next_ms = current.wrapping_add(1);
+            if timediff_u64(next_ms, ts_flush) < 0 {
+                ts_flush = next_ms;
+            }
+        }
         if !self.snd_queue.is_empty() || !self.snd_buf.is_empty() {
             let mut consider = |ts: u64| {
                 let diff = timediff_u64(ts, current);
@@ -3210,5 +3530,55 @@ mod tests {
             assert_eq!(kcp.recv().unwrap(), expected);
         }
         assert_eq!(kcp.rcv_nxt, start.wrapping_add(26));
+    }
+
+    /// 验证顺序累计 ACK（单包与合包）不会写入 `acknowledged` 位图，也不会污染 `max_fastack`。
+    #[tokio::test]
+    async fn test_in_order_cumulative_ack_skips_acknowledged_and_max_fastack() {
+        let mut kcp = Kcp::new(1, KcpConfig::fast_mode_with_wnd(64, 64)).unwrap();
+        kcp.rmt_wnd = 64;
+        kcp.peer_seen = true;
+        kcp.current = 100;
+        kcp.set_output(|d| Box::pin(async move { Ok(d.len()) }));
+
+        for i in 0..4u8 {
+            kcp.send(&[i; 8]).unwrap();
+        }
+        kcp.flush().await.unwrap();
+        assert_eq!(kcp.nsnd_buf, 4);
+
+        // 单包顺序累计 ACK：sn=0, una=1
+        let ack0 =
+            KcpPacket::new_without_data(KcpPacketHeader::new(1, KcpCmd::Ack, 0, 64, 100, 0, 1, 0))
+                .to_bytes()
+                .unwrap();
+        kcp.input(&ack0).unwrap();
+        assert_eq!(kcp.snd_una, 1);
+        assert!(
+            kcp.acknowledged.bits.iter().all(|&w| w == 0) && kcp.acknowledged.overflow.is_empty(),
+            "顺序累计 ACK 不应写入 acknowledged"
+        );
+        assert_eq!(kcp.max_fastack, 0, "顺序累计 ACK 不应污染 max_fastack");
+        assert!(kcp.snd_buf.iter().all(|s| s.fastack == 0));
+
+        // 合包顺序累计 ACK：[Ack(sn=1, una=2), Ack(sn=2, una=3)]
+        let mut coalesced =
+            KcpPacket::new_without_data(KcpPacketHeader::new(1, KcpCmd::Ack, 0, 64, 100, 1, 2, 0))
+                .to_bytes()
+                .unwrap();
+        coalesced.extend_from_slice(
+            &KcpPacket::new_without_data(KcpPacketHeader::new(1, KcpCmd::Ack, 0, 64, 100, 2, 3, 0))
+                .to_bytes()
+                .unwrap(),
+        );
+        kcp.input(&coalesced).unwrap();
+        assert_eq!(kcp.snd_una, 3);
+        assert!(
+            kcp.acknowledged.bits.iter().all(|&w| w == 0) && kcp.acknowledged.overflow.is_empty(),
+            "合包顺序累计 ACK 不应写入 acknowledged"
+        );
+        assert_eq!(kcp.max_fastack, 0, "合包顺序累计 ACK 不应污染 max_fastack");
+        assert_eq!(kcp.snd_buf.len(), 1);
+        assert_eq!(kcp.snd_buf.front().unwrap().fastack, 0);
     }
 }
