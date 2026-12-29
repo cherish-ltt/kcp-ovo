@@ -330,7 +330,7 @@ async fn main() -> kcp_ovo::KcpResult<()> {
 零窗口或不在 `25..=65507` 内的 MTU。MTU 包含 24 字节 KCP 头，不包含 UDP/IP 头。
 发送上限按实际配置计算为 `255 * (mtu - 24)` 字节，同时消息分片数须能放入对端接收窗口。
 参数不会自动协商，应用应分块发送大数据。
-后台 `StreamConfig.update_interval` 与协议 `KcpConfig.interval` 各自控制更新驱动和刷新周期；
+后台 `StreamConfig.update_interval` 做非零合法性校验，事件循环按需 Tickless 精准定时调度，协议刷新周期由 `KcpConfig.interval` 控制；
 调参不能替代实际链路测量。完整约束见 [API 指南](docs/api-guide.md#高层协议配置)。
 
 通过 `stream.diagnostics()` 或 `listener.diagnostics_for(peer_addr)` 可以立即读取

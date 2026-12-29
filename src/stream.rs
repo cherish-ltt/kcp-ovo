@@ -97,10 +97,12 @@ fn recv_client_batch(socket: &UdpSocket, kcp: &mut Kcp) -> (bool, bool) {
     CLIENT_RECV_BUF.with(|cell| {
         let mut buf = cell.borrow_mut();
         let mut received = false;
+        let mut now_ms = None;
         for _ in 0..256 {
             match socket.try_recv(&mut buf[..]) {
                 Ok(n) => {
                     received = true;
+                    kcp.current = *now_ms.get_or_insert_with(current_millis);
                     if let Err(e) = kcp.input(&buf[..n]) {
                         error!("kcp input err:{}", e);
                     }
@@ -729,21 +731,27 @@ struct ListenerLoop {
 }
 
 impl ListenerLoop {
-    fn schedule_session(&mut self, addr: SocketAddr, now_ms: u64) {
-        let Some(s) = self.sessions.get_mut(&addr) else { return };
+    fn schedule_session_entry(
+        schedule: &mut BinaryHeap<Reverse<(u64, u64, u64, SocketAddr)>>,
+        max_sessions: usize,
+        addr: SocketAddr,
+        s: &mut ListenerSession,
+        now_ms: u64,
+    ) -> bool {
         let next_due = s.kcp.next_wakeup_ms(now_ms);
         if next_due == s.sched_due {
-            return;
+            return false;
         }
         s.sched_due = next_due;
         s.sched_gen = s.sched_gen.wrapping_add(1);
         if let Some(due) = next_due {
-            self.schedule.push(Reverse((due, s.id, s.sched_gen, addr)));
-            let cap_limit = self.max_sessions.saturating_mul(2).max(64);
-            if self.schedule.len() > cap_limit {
-                self.compact_schedule();
+            schedule.push(Reverse((due, s.id, s.sched_gen, addr)));
+            let cap_limit = max_sessions.saturating_mul(2).max(64);
+            if schedule.len() > cap_limit {
+                return true;
             }
         }
+        false
     }
 
     #[cold]
@@ -788,15 +796,6 @@ impl ListenerLoop {
                 s.sched_due = None;
             }
             out.push(addr);
-        }
-    }
-
-    fn enqueue_readable(&mut self, addr: SocketAddr) {
-        if let Some(s) = self.sessions.get_mut(&addr)
-            && !s.queued_readable
-        {
-            s.queued_readable = true;
-            self.readable_queue.push_back(addr);
         }
     }
 
@@ -861,12 +860,12 @@ impl ListenerLoop {
         true
     }
 
-    fn drain_session_readable(
-        &mut self,
+    fn drain_readable_entry(
+        readable_queue: &mut VecDeque<SocketAddr>,
         addr: SocketAddr,
+        s: &mut ListenerSession,
         recv_tx: &Sender<ReceivedMessage>,
     ) -> Option<bool> {
-        let Some(s) = self.sessions.get_mut(&addr) else { return Some(false) };
         let validity = &s.received;
         let mut dirty = false;
         let wrap = |data| ReceivedMessage { data, addr, valid: validity.clone() };
@@ -875,27 +874,23 @@ impl ListenerLoop {
             s.diagnostics.update(&s.kcp);
             finish_drain(&s.kcp, &mut s.pending, &s.lifecycle);
         }
-        if res == Some(true) {
-            self.enqueue_readable(addr);
+        if res == Some(true) && !s.queued_readable {
+            s.queued_readable = true;
+            readable_queue.push_back(addr);
         }
         res
     }
 
-    async fn flush_session(
-        &mut self,
-        socket: &UdpSocket,
-        addr: SocketAddr,
+    async fn flush_entry(
+        scratch: &mut Vec<u8>,
+        sink: &mut UdpSink<'_>,
+        s: &mut ListenerSession,
         now: u64,
         mode: FlushMode,
-    ) {
-        let Some(s) = self.sessions.get_mut(&addr) else { return };
-        let mut sink = UdpSink { socket, peer: Some(addr), wait: Duration::from_millis(100) };
-        let outcome = flush_kcp(&mut s.kcp, now, mode, &mut self.scratch, &mut sink).await;
+    ) -> bool {
+        let outcome = flush_kcp(&mut s.kcp, now, mode, scratch, sink).await;
         match outcome {
-            FlushOutcome::Failed => {
-                self.remove_session(addr);
-                return;
-            },
+            FlushOutcome::Failed => return false,
             FlushOutcome::Flushed => {
                 s.diagnostics.update(&s.kcp);
                 finish_drain(&s.kcp, &mut s.pending, &s.lifecycle);
@@ -908,39 +903,91 @@ impl ListenerLoop {
                 finish_drain(&s.kcp, &mut s.pending, &s.lifecycle);
             },
         }
-        self.schedule_session(addr, now);
+        true
+    }
+
+    fn drain_session_commands_entry(
+        wake: &CommandWake,
+        addr: SocketAddr,
+        s: &mut ListenerSession,
+    ) -> (bool, bool) {
+        s.wake_queued.store(false, Ordering::Release);
+        finish_drain(&s.kcp, &mut s.pending, &s.lifecycle);
+        if s.pending.is_some() {
+            return (false, false);
+        }
+        let (fatal, consumed) =
+            drain_send_commands(None, &mut s.kcp, &mut s.cmd_rx, &mut s.pending);
+        finish_drain(&s.kcp, &mut s.pending, &s.lifecycle);
+        // 若单次 64 条上限截断且无挂起屏障，重新投递一次唤醒以继续消费剩余命令。
+        if !fatal
+            && s.pending.is_none()
+            && !s.cmd_rx.is_empty()
+            && !s.wake_queued.swap(true, Ordering::AcqRel)
+        {
+            wake.push(addr);
+        }
+        (fatal, consumed)
     }
 
     async fn process_session_commands(&mut self, socket: &UdpSocket, addr: SocketAddr, now: u64) {
-        let mut fatal = false;
-        let mut changed = false;
-        let mut rearm_more = false;
-        if let Some(s) = self.sessions.get_mut(&addr) {
-            s.wake_queued.store(false, Ordering::Release);
-            finish_drain(&s.kcp, &mut s.pending, &s.lifecycle);
-            if s.pending.is_none() {
-                let (err, consumed) =
-                    drain_send_commands(None, &mut s.kcp, &mut s.cmd_rx, &mut s.pending);
-                fatal = err;
-                changed = consumed;
-                finish_drain(&s.kcp, &mut s.pending, &s.lifecycle);
-                // 若单次 64 条上限截断且无挂起屏障，重新投递一次唤醒以继续消费剩余命令。
-                if !fatal && s.pending.is_none() && !s.cmd_rx.is_empty() {
-                    rearm_more = !s.wake_queued.swap(true, Ordering::AcqRel);
-                }
-            }
-        }
-        if fatal {
-            self.remove_session(addr);
-        } else {
-            if rearm_more {
-                self.wake.push(addr);
-            }
-            if changed {
-                self.flush_session(socket, addr, now, FlushMode::Immediate).await;
+        let mut sink = UdpSink { socket, peer: Some(addr), wait: Duration::from_millis(100) };
+        let (failed, needs_compact) = {
+            let Some(s) = self.sessions.get_mut(&addr) else { return };
+            let (fatal, changed) = Self::drain_session_commands_entry(&self.wake, addr, s);
+            if fatal
+                || (changed
+                    && !Self::flush_entry(
+                        &mut self.scratch,
+                        &mut sink,
+                        s,
+                        now,
+                        FlushMode::Immediate,
+                    )
+                    .await)
+            {
+                (true, false)
             } else {
-                self.schedule_session(addr, now);
+                let compact = Self::schedule_session_entry(
+                    &mut self.schedule,
+                    self.max_sessions,
+                    addr,
+                    s,
+                    now,
+                );
+                (false, compact)
             }
+        };
+        if failed {
+            self.remove_session(addr);
+        } else if needs_compact {
+            self.compact_schedule();
+        }
+    }
+
+    async fn process_due_session(&mut self, socket: &UdpSocket, addr: SocketAddr, now: u64) {
+        let mut sink = UdpSink { socket, peer: Some(addr), wait: Duration::from_millis(100) };
+        let (failed, needs_compact) = {
+            let Some(s) = self.sessions.get_mut(&addr) else { return };
+            let (fatal, changed) = Self::drain_session_commands_entry(&self.wake, addr, s);
+            let mode = if changed { FlushMode::Immediate } else { FlushMode::Periodic };
+            if fatal || !Self::flush_entry(&mut self.scratch, &mut sink, s, now, mode).await {
+                (true, false)
+            } else {
+                let compact = Self::schedule_session_entry(
+                    &mut self.schedule,
+                    self.max_sessions,
+                    addr,
+                    s,
+                    now,
+                );
+                (false, compact)
+            }
+        };
+        if failed {
+            self.remove_session(addr);
+        } else if needs_compact {
+            self.compact_schedule();
         }
     }
 
@@ -951,30 +998,55 @@ impl ListenerLoop {
         permit: Permit<'_, ReceivedMessage>,
     ) -> bool {
         while let Some(addr) = self.readable_queue.pop_front() {
-            let Some(s) = self.sessions.get_mut(&addr) else { continue };
-            s.queued_readable = false;
-            if s.kcp.peeksize().is_err() {
-                continue;
-            }
-            let was_full = s.kcp.nrcv_que >= s.kcp.rcv_wnd as usize;
-            let validity = s.received.clone();
-            let mut dirty = false;
-            deliver_one(
-                &mut s.kcp,
-                permit,
-                &|data| ReceivedMessage { data, addr, valid: validity.clone() },
-                &mut dirty,
-            );
-            let res = self.drain_session_readable(addr, recv_tx);
             let now_ms = current_millis();
-            if was_full
-                && self.sessions.get(&addr).is_some_and(|s| s.kcp.nrcv_que < s.kcp.rcv_wnd as usize)
-            {
-                self.flush_session(socket, addr, now_ms, FlushMode::WindowReopen).await;
-            } else {
-                self.schedule_session(addr, now_ms);
+            let mut sink = UdpSink { socket, peer: Some(addr), wait: Duration::from_millis(100) };
+            let (ok, failed, needs_compact) = {
+                let Some(s) = self.sessions.get_mut(&addr) else { continue };
+                s.queued_readable = false;
+                if s.kcp.peeksize().is_err() {
+                    continue;
+                }
+                let was_full = s.kcp.nrcv_que >= s.kcp.rcv_wnd as usize;
+                let validity = s.received.clone();
+                let mut dirty = false;
+                deliver_one(
+                    &mut s.kcp,
+                    permit,
+                    &|data| ReceivedMessage { data, addr, valid: validity.clone() },
+                    &mut dirty,
+                );
+                let res = Self::drain_readable_entry(&mut self.readable_queue, addr, s, recv_tx);
+                let failed = if was_full && s.kcp.nrcv_que < s.kcp.rcv_wnd as usize {
+                    !Self::flush_entry(
+                        &mut self.scratch,
+                        &mut sink,
+                        s,
+                        now_ms,
+                        FlushMode::WindowReopen,
+                    )
+                    .await
+                } else {
+                    false
+                };
+                let compact = if failed {
+                    false
+                } else {
+                    Self::schedule_session_entry(
+                        &mut self.schedule,
+                        self.max_sessions,
+                        addr,
+                        s,
+                        now_ms,
+                    )
+                };
+                (res.is_some(), failed, compact)
+            };
+            if failed {
+                self.remove_session(addr);
+            } else if needs_compact {
+                self.compact_schedule();
             }
-            return res.is_some();
+            return ok;
         }
         true
     }
@@ -1056,8 +1128,7 @@ impl ListenerLoop {
                     let now_ms = current_millis();
                     self.pop_due_sessions(now_ms, &mut active);
                     for &addr in &active {
-                        self.process_session_commands(&socket, addr, now_ms).await;
-                        self.flush_session(&socket, addr, now_ms, FlushMode::Periodic).await;
+                        self.process_due_session(&socket, addr, now_ms).await;
                     }
                 }
                 _ = cleanup_interval.tick(), if !self.sessions.is_empty() => {
@@ -1083,6 +1154,7 @@ impl ListenerLoop {
         touched: &mut Vec<SocketAddr>,
     ) -> bool {
         let batch_now = Instant::now();
+        let mut batch_now_ms = None;
         touched.clear();
         {
             let mut buf = PooledRecvBuf::acquire();
@@ -1096,39 +1168,97 @@ impl ListenerLoop {
                     },
                 };
                 if let Ok(header) = KcpPacketHeader::validate_datagram(&buf[..size]) {
-                    let ready = match self.sessions.get(&addr) {
-                        Some(s) => s.conv == header.conv,
-                        None => self.admit_session(addr, header.conv, batch_now),
-                    };
-                    if ready && let Some(s) = self.sessions.get_mut(&addr) {
-                        s.last_active = batch_now;
-                        s.kcp.input_validated(&buf[..size]);
-                        if !s.touched {
-                            s.touched = true;
-                            touched.push(addr);
+                    let now_ms = *batch_now_ms.get_or_insert_with(current_millis);
+                    if let Some(s) = self.sessions.get_mut(&addr) {
+                        if s.conv == header.conv {
+                            s.last_active = batch_now;
+                            s.kcp.current = now_ms;
+                            s.kcp.input_validated(&buf[..size]);
+                            if !s.touched {
+                                s.touched = true;
+                                touched.push(addr);
+                            }
                         }
+                    } else if self.admit_session(addr, header.conv, batch_now)
+                        && let Some(s) = self.sessions.get_mut(&addr)
+                    {
+                        s.last_active = batch_now;
+                        s.kcp.current = now_ms;
+                        s.kcp.input_validated(&buf[..size]);
+                        s.touched = true;
+                        touched.push(addr);
                     }
                 }
             }
         }
         if !touched.is_empty() {
-            let now_ms = current_millis();
+            let now_ms = batch_now_ms.unwrap_or_else(current_millis);
             for &addr in touched.iter() {
-                if let Some(s) = self.sessions.get_mut(&addr) {
+                let mut sink =
+                    UdpSink { socket, peer: Some(addr), wait: Duration::from_millis(100) };
+                let (closed, failed, needs_compact) = {
+                    let Some(s) = self.sessions.get_mut(&addr) else { continue };
                     s.touched = false;
-                }
-                if self.drain_session_readable(addr, recv_tx).is_none() {
+                    if Self::drain_readable_entry(&mut self.readable_queue, addr, s, recv_tx)
+                        .is_none()
+                    {
+                        (true, false, false)
+                    } else {
+                        let had_pending = s.pending.is_some();
+                        if !Self::flush_entry(
+                            &mut self.scratch,
+                            &mut sink,
+                            s,
+                            now_ms,
+                            FlushMode::Immediate,
+                        )
+                        .await
+                        {
+                            (false, true, false)
+                        } else if had_pending && s.pending.is_none() && !s.cmd_rx.is_empty() {
+                            let (fatal, changed) =
+                                Self::drain_session_commands_entry(&self.wake, addr, s);
+                            if fatal
+                                || (changed
+                                    && !Self::flush_entry(
+                                        &mut self.scratch,
+                                        &mut sink,
+                                        s,
+                                        now_ms,
+                                        FlushMode::Immediate,
+                                    )
+                                    .await)
+                            {
+                                (false, true, false)
+                            } else {
+                                let compact = Self::schedule_session_entry(
+                                    &mut self.schedule,
+                                    self.max_sessions,
+                                    addr,
+                                    s,
+                                    now_ms,
+                                );
+                                (false, false, compact)
+                            }
+                        } else {
+                            let compact = Self::schedule_session_entry(
+                                &mut self.schedule,
+                                self.max_sessions,
+                                addr,
+                                s,
+                                now_ms,
+                            );
+                            (false, false, compact)
+                        }
+                    }
+                };
+                if closed {
                     return false;
                 }
-                let had_pending = self.sessions.get(&addr).is_some_and(|s| s.pending.is_some());
-                self.flush_session(socket, addr, now_ms, FlushMode::Immediate).await;
-                if had_pending
-                    && self
-                        .sessions
-                        .get(&addr)
-                        .is_some_and(|s| s.pending.is_none() && !s.cmd_rx.is_empty())
-                {
-                    self.process_session_commands(socket, addr, now_ms).await;
+                if failed {
+                    self.remove_session(addr);
+                } else if needs_compact {
+                    self.compact_schedule();
                 }
             }
         }
