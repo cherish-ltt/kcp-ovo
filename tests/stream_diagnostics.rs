@@ -226,3 +226,55 @@ async fn queries_preserve_bidirectional_messages_on_damaged_and_blackout_links()
         relay.stop().await;
     }
 }
+
+#[tokio::test]
+async fn delayed_link_samples_real_rtt_for_client_and_listener() {
+    let mut listener = KcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay = UdpRelay::start(listener.local_addr(), Net::default().with_delay(35), 4802).await;
+    let mut client = KcpStream::connect(relay.addr).await.unwrap();
+
+    client.send(b"ping-1").await.unwrap();
+    let (req, peer) = timeout(LIMIT, listener.recv()).await.unwrap().unwrap();
+    assert_eq!(req, b"ping-1");
+
+    listener.send_to(b"pong-1", peer).await.unwrap();
+    let resp = timeout(LIMIT, client.recv()).await.unwrap().unwrap();
+    assert_eq!(resp, b"pong-1");
+
+    client.drain(LIMIT).await.unwrap();
+    listener.drain_to(peer, LIMIT).await.unwrap();
+
+    let client_diag = sample_when(
+        || client.diagnostics(),
+        |snapshot| snapshot.smoothed_rtt_ms.is_some() && snapshot.in_flight_segments == 0,
+    )
+    .await;
+    let listener_diag = sample_when(
+        || listener.diagnostics_for(peer),
+        |snapshot| snapshot.smoothed_rtt_ms.is_some() && snapshot.in_flight_segments == 0,
+    )
+    .await;
+
+    let client_rtt = client_diag.smoothed_rtt_ms.unwrap();
+    let listener_rtt = listener_diag.smoothed_rtt_ms.unwrap();
+    assert!(
+        client_rtt >= 50,
+        "expected client smoothed_rtt_ms >= 50 on 70ms RTT link, got {client_rtt}ms"
+    );
+    assert!(
+        listener_rtt >= 50,
+        "expected listener smoothed_rtt_ms >= 50 on 70ms RTT link, got {listener_rtt}ms"
+    );
+    assert!(
+        client_diag.retransmission_timeout_ms >= 50,
+        "expected client RTO >= 50ms on 70ms RTT link, got {}ms",
+        client_diag.retransmission_timeout_ms
+    );
+    assert!(
+        listener_diag.retransmission_timeout_ms >= 50,
+        "expected listener RTO >= 50ms on 70ms RTT link, got {}ms",
+        listener_diag.retransmission_timeout_ms
+    );
+
+    relay.stop().await;
+}

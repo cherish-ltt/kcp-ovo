@@ -112,15 +112,15 @@ async fn main() -> kcp_ovo::KcpResult<()> {
 }
 ```
 
-构造函数在解析地址或绑定 socket 前验证：MTU 为 `29..=65507` 字节、收发窗口非零、
-`stream_mode=false`，不满足时返回 `KcpError::InvalidConfig`。MTU 包含 28 字节 KCP 头，
+构造函数在解析地址或绑定 socket 前验证：MTU 为 `25..=65507` 字节、收发窗口非零、
+`stream_mode=false`，不满足时返回 `KcpError::InvalidConfig`。MTU 包含 24 字节标准 KCP 头，
 不包含 UDP/IP 头；65507 是本接口为 IPv4/IPv6 采用的共同 UDP 载荷上限，并不保证路径或操作系统接受该大小。
 `normal_mode()`、`fast_mode()` 的重传/拥塞策略均可使用，底层字节流模式只通过 `Kcp` 使用。
 
-`StreamConfig.update_interval` 是后台调用 `update` 的周期，`KcpConfig.interval` 是协议刷新周期；
-把协议周期调得比后台周期短不会增加后台唤醒次数。参数不会自动协商，两端 MTU 和窗口可以不同，
+`StreamConfig.update_interval` 会做非零合法性校验，后台采用按需 Tickless 精准定时调度，`KcpConfig.interval` 是协议刷新周期；
+参数不会自动协商，两端 MTU 和窗口可以不同，
 但单条消息的分片数须能放入对端接收窗口，否则消息可能无法完成组装。
-`send`、`try_send`、`send_to` 都按本端实际 `MSS = mtu - 28` 校验，最多发送 `255 * MSS` 字节，
+`send`、`try_send`、`send_to` 都按本端实际 `MSS = mtu - 24` 校验，最多发送 `255 * MSS` 字节，
 超出时在入队前返回 `InvalidConfig`，不影响此前及后续合法消息；更大的数据应由应用分块。
 
 ## 底层 Kcp
@@ -143,7 +143,7 @@ async fn main() -> kcp_ovo::KcpResult<()> {
 | 构造入口接受 Tokio 的 `ToSocketAddrs` | 改为标准库 `ToSocketAddrs + Send + 'static` |
 
 Header 解析返回 `(KcpPacketHeader, &[u8])`，其中剩余切片借用原输入；Header 与 Packet
-解析都只将输入推进 28 字节到载荷起点，不消费载荷。短头错误不推进输入；完整头但载荷不足时，
+解析都只将输入推进 24 字节到载荷起点，不消费载荷。短头错误不推进输入；完整头但载荷不足时，
 Packet 解析返回错误且输入已推进头部。Packet 仅复制头部声明长度的载荷，返回值独立于原输入存活。
 
 ```rust

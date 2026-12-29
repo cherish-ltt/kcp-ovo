@@ -111,7 +111,7 @@ impl KcpSender {
 
     /// 尝试入队；队满或连接终止时明确报错（先预留槽位再复制载荷，满队拒绝零载荷分配）。
     pub fn try_send(&self, data: &[u8]) -> KcpResult<()> {
-        self.lifecycle.with_open(|| ())?;
+        self.lifecycle.ensure_open()?;
         Kcp::validate_send_size(data.len(), self.mss, false)?;
         let permit = self
             .channel
@@ -124,7 +124,7 @@ impl KcpSender {
 
     /// 接管独立载荷缓冲区并尝试非阻塞入队；先校验长度并 `try_reserve()` 预留槽位再提交，零载荷拷贝。
     pub fn try_send_owned(&self, data: Vec<u8>) -> KcpResult<()> {
-        self.lifecycle.with_open(|| ())?;
+        self.lifecycle.ensure_open()?;
         Kcp::validate_send_size(data.len(), self.mss, false)?;
         let permit = self
             .channel
@@ -150,13 +150,13 @@ impl KcpSender {
     }
 
     fn prepare(&self, data: &[u8]) -> KcpResult<(Self, Vec<u8>)> {
-        self.lifecycle.with_open(|| ())?;
+        self.lifecycle.ensure_open()?;
         Kcp::validate_send_size(data.len(), self.mss, false)?;
         Ok((self.clone(), data.to_vec()))
     }
 
     fn prepare_owned(&self, data: Vec<u8>) -> KcpResult<(Self, Vec<u8>)> {
-        self.lifecycle.with_open(|| ())?;
+        self.lifecycle.ensure_open()?;
         Kcp::validate_send_size(data.len(), self.mss, false)?;
         Ok((self.clone(), data))
     }
@@ -237,7 +237,7 @@ impl KcpListenerSender {
     }
 
     fn target(&self, addr: SocketAddr) -> KcpResult<KcpSender> {
-        self.lifecycle.with_open(|| ())?;
+        self.lifecycle.ensure_open()?;
         self.clients
             .get(&addr)
             .map(|client| client.sender.clone())
@@ -263,7 +263,7 @@ pub(super) async fn close_session(
     addr: SocketAddr,
     target: Option<u64>,
 ) -> KcpResult<bool> {
-    lifecycle.with_open(|| ())?;
+    lifecycle.ensure_open()?;
     let Some(target) = target else { return Ok(false) };
     let (completed, result) = oneshot::channel();
     let permit = lifecycle.reserve_open(&sender, "listener stopped").await?;

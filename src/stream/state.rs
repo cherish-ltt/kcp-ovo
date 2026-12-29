@@ -84,6 +84,11 @@ impl Lifecycle {
         self.open_flag.load(Ordering::Acquire)
     }
 
+    #[inline]
+    pub(super) fn ensure_open(&self) -> KcpResult<()> {
+        if self.is_open() { Ok(()) } else { Err(stopped("send worker stopped")) }
+    }
+
     pub(super) fn try_is_open(&self) -> KcpResult<bool> {
         self.open
             .try_lock()
