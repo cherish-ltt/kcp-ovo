@@ -1142,3 +1142,127 @@ async fn check_probe_deadline_executes_probe_without_spinning() {
     let after = sink.kcp.borrow().check(next);
     assert!(after > next, "触发探测后 check({next}) 必须前移，实际返回 {after}");
 }
+
+/// 同毫秒乱序 ACK 触发 fast_due 后，check() 必须返回 current 且同毫秒 update() 立即快速重传；
+/// 普通待发 ACK 仍遵循 ts_flush，且同毫秒连续乱序 ACK 不会将单段刷爆 dead_link。
+#[tokio::test]
+async fn fast_due_triggers_same_ms_retransmit_and_respects_throttling() {
+    let config = KcpConfig {
+        nodelay: true,
+        interval: 100,
+        fastresend: 2,
+        nocwnd: true,
+        snd_wnd: 64,
+        rcv_wnd: 64,
+        ..KcpConfig::default()
+    };
+    let mut sink = Sink::new(config);
+    sink.kcp.borrow_mut().input(&common::stress::control_packet(1, KcpCmd::Wins, 64)).unwrap();
+
+    for i in 0..8u8 {
+        sink.kcp.borrow_mut().send(&[i; 16]).unwrap();
+    }
+    sink.update(100).await.unwrap();
+    assert_eq!(sink.count_cmd(KcpCmd::Push), 8);
+    // interval=100 -> ts_flush = 200
+    assert_eq!(sink.kcp.borrow().ts_flush, 200);
+
+    // 普通待发 ACK（无 fast_due）：check(100) 必须仍遵循 ts_flush，不得立即返回 100
+    sink.kcp.borrow_mut().input(&push_packet(1, 0, b"inbound")).unwrap();
+    assert!(sink.kcp.borrow().check(100) > 100, "普通待发 ACK 仍应遵循 ts_flush 调度");
+
+    // 同一毫秒 t=100 收到 sn=1, 2 的乱序 ACK（una=0）：sn=0 触发 fast_due
+    for sn in [1u32, 2] {
+        let ack = common::stress::raw_packet(
+            RawHeader {
+                conv: 1,
+                cmd: KcpCmd::Ack as u8,
+                wnd: 64,
+                ts: 100,
+                sn,
+                una: 0,
+                ..RawHeader::default()
+            },
+            &[],
+        );
+        sink.kcp.borrow_mut().input(&ack).unwrap();
+    }
+
+    assert_eq!(sink.kcp.borrow().check(100), 100, "fast_due 挂起时 check(100) 必须立刻返回 100");
+
+    sink.clear();
+    sink.update(100).await.unwrap();
+    let retrans: Vec<u32> = decode_headers(&sink.emitted())
+        .into_iter()
+        .filter(|h| h.cmd == KcpCmd::Push)
+        .map(|h| h.sn)
+        .collect();
+    assert_eq!(retrans, vec![0], "同毫秒 update(100) 必须立即快速重传 sn=0");
+
+    // 同毫秒继续涌入多批乱序 ACK：每段在同毫秒内受节流保护（最多 2 次快速重传），不会刷爆 dead_link
+    for batch in [[3u32, 4], [5, 6], [6, 7], [5, 7]] {
+        for sn in batch {
+            let ack = common::stress::raw_packet(
+                RawHeader {
+                    conv: 1,
+                    cmd: KcpCmd::Ack as u8,
+                    wnd: 64,
+                    ts: 100,
+                    sn,
+                    una: 0,
+                    ..RawHeader::default()
+                },
+                &[],
+            );
+            sink.kcp.borrow_mut().input(&ack).unwrap();
+        }
+        sink.update(100).await.expect("同毫秒连续乱序 ACK 不得误触发 dead_link");
+    }
+
+    let xmit_same_ms = sink.kcp.borrow().snd_buf.front().unwrap().xmit;
+    assert!(xmit_same_ms <= 3, "同毫秒内首传 + 最多 2 次快速重传，实际 xmit={xmit_same_ms}");
+    // 受同毫秒节流挂起时，check(100) 应收紧至 101 以便下一毫秒立刻续传
+    assert_eq!(sink.kcp.borrow().check(100), 101, "同毫秒节流挂起时应安排下一毫秒继续快速重传");
+}
+
+/// 稳态 recv() 不产生冗余 WINS，满窗恢复或 rcv_nxt 推进时必发 WINS
+#[tokio::test]
+async fn steady_recv_omits_redundant_wins_while_recovery_or_rcv_nxt_advance_emits_wins() {
+    let mut sink = Sink::new(KcpConfig::fast_mode_with_wnd(16, 4));
+    sink.update(0).await.unwrap();
+    sink.clear();
+
+    // 场景 A：稳态（nrcv_que=1 < rcv_wnd=4），recv() 后不得产生冗余 WINS
+    sink.kcp.borrow_mut().input(&push_packet(1, 0, b"m0")).unwrap();
+    let msg0 = sink.kcp.borrow_mut().recv().unwrap();
+    assert_eq!(&msg0[..], b"m0");
+    sink.update(100).await.unwrap();
+    assert_eq!(sink.count_cmd(KcpCmd::Wins), 0, "稳态未满窗读取不应触发冗余 WINS");
+
+    // 场景 B：填满接收队列（nrcv_que=4 == rcv_wnd=4），recv() 消费后必须触发 WINS
+    for sn in 1..=4u32 {
+        sink.kcp.borrow_mut().input(&push_packet(1, sn, &[sn as u8; 4])).unwrap();
+    }
+    assert_eq!(sink.kcp.borrow().nrcv_que, 4);
+    let _ = sink.kcp.borrow_mut().recv().unwrap();
+    assert_eq!(sink.kcp.borrow().nrcv_que, 3);
+    sink.clear();
+    sink.update(200).await.unwrap();
+    assert_eq!(sink.count_cmd(KcpCmd::Wins), 1, "满窗恢复后必须发出 WINS 通知对端");
+
+    // 场景 C：队列已满且有后续连续段滞留在 rcv_buf，recv() 腾出空位推进 rcv_nxt 后必须发 WINS
+    // 当前 rcv_queue 有 sn=2,3,4（nrcv_que=3），再收 sn=5（填满 nrcv_que=4）和 sn=6（滞留在 rcv_buf）
+    sink.kcp.borrow_mut().input(&push_packet(1, 5, b"m5")).unwrap();
+    sink.kcp.borrow_mut().input(&push_packet(1, 6, b"m6")).unwrap();
+    assert_eq!(sink.kcp.borrow().nrcv_que, 4);
+    assert_eq!(sink.kcp.borrow().rcv_nxt, 6);
+
+    // 连续读 2 条，sn=6 得以从 rcv_buf 搬入 rcv_queue，rcv_nxt 推进至 7 且 nrcv_que=3 < 4
+    let _ = sink.kcp.borrow_mut().recv().unwrap();
+    let _ = sink.kcp.borrow_mut().recv().unwrap();
+    assert_eq!(sink.kcp.borrow().rcv_nxt, 7);
+    assert_eq!(sink.kcp.borrow().nrcv_que, 3);
+    sink.clear();
+    sink.update(300).await.unwrap();
+    assert_eq!(sink.count_cmd(KcpCmd::Wins), 1, "rcv_nxt 推进且队列未满时必须发出 WINS");
+}
